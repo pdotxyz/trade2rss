@@ -1,0 +1,32 @@
+name: trade2rss
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [trade-rss]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trade2rss
+  cancel-in-progress: false
+
+jobs:
+  update-feed:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Generate RSS feed
+        run: uv run trade2rss.py
+
+      - name: Commit updated feed
+        uses: stefanzweifel/git-auto-commit-action@v5
+        with:
+          commit_message: "Update trade RSS feed"
+          file_pattern: "docs/*.xml docs/*.json"
