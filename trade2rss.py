@@ -1,0 +1,402 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["websocket-client", "numpy"]
+# ///
+"""Fetch daily trade data for symbols.txt and write an RSS feed to docs/trade.xml."""
+import html
+import json
+import random
+import re
+import string
+import sys
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta
+from email.utils import format_datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from websocket import create_connection
+
+from pca_ri import pca_ri
+
+EASTERN = ZoneInfo("America/New_York")
+FEED = Path("docs/trade.xml")
+CONGRESS_FEED = Path("docs/congress.xml")
+MAX_ITEMS = 30
+NO_VOLUME_TYPES = {"index", "spread", "forex", "economic"}
+
+
+# ---------- data sources: each returns (bars, type); bar = [t, o, h, l, c, v] ----------
+
+def tv_bars(symbol, n=400, tf="1D"):
+    """Bars from TradingView's public chart websocket (no login)."""
+    def msg(f, p):
+        s = json.dumps({"m": f, "p": p})
+        return f"~m~{len(s)}~m~{s}"
+
+    ws = create_connection("wss://data.tradingview.com/socket.io/websocket",
+                           header={"Origin": "https://www.tradingview.com"}, timeout=10)
+    cs = "cs_" + "".join(random.choices(string.ascii_lowercase, k=12))
+    ws.send(msg("set_auth_token", ["unauthorized_user_token"]))
+    ws.send(msg("chart_create_session", [cs, ""]))
+    ws.send(msg("resolve_symbol", [cs, "sym1", "=" + json.dumps({"symbol": symbol, "adjustment": "splits"})]))
+    ws.send(msg("create_series", [cs, "ser1", "s1", "sym1", tf, n]))
+    buf, start = "", time.time()
+    try:
+        while time.time() - start < 20:
+            r = ws.recv()
+            if re.match(r"~m~\d+~m~~h~", r):  # heartbeat
+                ws.send(r)
+                continue
+            buf += r
+            if any(k in r for k in ("series_completed", "symbol_error", "series_error", "critical_error")):
+                break
+    finally:
+        ws.close()
+    m = re.search(r'"s":\[(.*?)\],"ns"', buf)
+    if not m:
+        raise RuntimeError("no data from TradingView")
+    bars = [x["v"] for x in json.loads("[" + m.group(1) + "]")]
+    t = re.search(r'"symbol_resolved".*?"type":"(\w+)"', buf)
+    return bars, (t.group(1) if t else "")
+
+
+def get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "trade2rss/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.load(r)
+
+
+def coinmetrics_mvrv():
+    d = get_json("https://community-api.coinmetrics.io/v4/timeseries/asset-metrics"
+                 "?assets=btc&metrics=CapMVRVCur&frequency=1d&page_size=400&paging_from=end")
+    return [[datetime.fromisoformat(x["time"][:10]).timestamp(), None, None, None,
+             float(x["CapMVRVCur"]), None] for x in d["data"]], "economic"
+
+
+def cmc_altseason():
+    end = int(time.time())
+    d = get_json(f"https://api.coinmarketcap.com/data-api/v3/altcoin-season/chart?start={end - 400 * 86400}&end={end}")
+    return [[int(p["timestamp"]), None, None, None, float(p["altcoinIndex"]), None]
+            for p in d["data"]["points"]], "economic"
+
+
+def et_noon(d):
+    """Timestamp at noon US-Eastern of date d (keeps the day label unambiguous)."""
+    return datetime(d.year, d.month, d.day, 12, tzinfo=EASTERN).timestamp()
+
+
+def et_daily(hourly):
+    """Aggregate hourly bars into US-Eastern calendar days; drop first and current (partial) days."""
+    days = {}
+    for b in hourly:
+        d = datetime.fromtimestamp(b[0], EASTERN).date()
+        v = b[5] if len(b) > 5 else 0
+        if d not in days:
+            days[d] = [b[1], b[2], b[3], b[4], v]
+        else:
+            x = days[d]
+            x[1], x[2], x[3], x[4] = max(x[1], b[2]), min(x[2], b[3]), b[4], x[4] + v
+    today = datetime.now(EASTERN).date()
+    out = []
+    for d in sorted(days)[1:]:
+        if d >= today:
+            continue
+        out.append([et_noon(d), *days[d]])
+    return out
+
+
+HOURS = 24 * 300
+
+
+def bitfinex_premium():
+    """BITFINEX:BTCUSD - avg(BINANCE:BTCUSDT, COINBASE:BTCUSD), hourly closes -> US-Eastern days."""
+    legs = [{b[0]: b[4] for b in tv_bars(s, n=HOURS, tf="60")[0]}
+            for s in ("BITFINEX:BTCUSD", "BINANCE:BTCUSDT", "COINBASE:BTCUSD")]
+    hourly = []
+    for t in sorted(set(legs[0]) & set(legs[1]) & set(legs[2])):
+        p = legs[0][t] - (legs[1][t] + legs[2][t]) / 2
+        hourly.append([t, p, p, p, p])
+    return et_daily(hourly), "spread"
+
+
+def btc_vwap_prem():
+    """(US-Eastern day close - that day's VWAP) / VWAP %, Binance BTC perp, hourly hlc3*volume."""
+    days = {}
+    for b in tv_bars("BINANCE:BTCUSDT.P", n=HOURS, tf="60")[0]:
+        x = days.setdefault(datetime.fromtimestamp(b[0], EASTERN).date(), [0.0, 0.0, 0.0])
+        x[0] += (b[2] + b[3] + b[4]) / 3 * b[5]
+        x[1] += b[5]
+        x[2] = b[4]
+    today = datetime.now(EASTERN).date()
+    bars = []
+    for d in sorted(days)[1:]:
+        if d < today and days[d][1]:
+            p = pct(days[d][2], days[d][0] / days[d][1])
+            bars.append([et_noon(d), p, p, p, p])
+    return bars, "spread"
+
+
+def okx_btc_cvd():
+    """Daily net taker volume (buy - sell) in BTC, OKX BTC-USDT perp, UTC days; drops the current day."""
+    d = get_json("https://www.okx.com/api/v5/rubik/stat/taker-volume-contract"
+                 "?instId=BTC-USDT-SWAP&period=1D&unit=0&limit=100")["data"]
+    now = time.time()
+    bars = []
+    for ts, sell, buy in reversed(d):  # API returns newest first
+        t = int(ts) / 1000
+        if t + 86400 <= now:
+            x = float(buy) - float(sell)
+            bars.append([t, x, x, x, x])
+    return bars, "economic"
+
+
+def binance_us_book(metric):
+    """Snapshot from Binance.US BTCUSDT top-5 order book (same formulas as spread_orderbook_zscore_alert.py,
+    except spread = ask - bid so it is positive)."""
+    d = get_json("https://api.binance.us/api/v3/depth?symbol=BTCUSDT&limit=5")
+    bids = [(float(p), float(q)) for p, q in d["bids"]]
+    asks = [(float(p), float(q)) for p, q in d["asks"]]
+    mid = (bids[0][0] + asks[0][0]) / 2
+    bid_vol, ask_vol = sum(q for _, q in bids), sum(q for _, q in asks)
+    vwap = sum(p * q for p, q in bids + asks) / (bid_vol + ask_vol)
+    x = {"spread": (asks[0][0] - bids[0][0]) / mid * 100,
+         "imbalance": (bid_vol - ask_vol) / (bid_vol + ask_vol),
+         "vwap_prem": (mid - vwap) / vwap * 100}[metric]
+    return [[time.time(), None, None, None, x]], "economic"
+
+
+OKX_BTC_CONTRACT = 0.01  # BTC per BTC-USDT-SWAP contract (OKX ctVal)
+
+
+def okx_btc_liq_24h():
+    """Total BTC liquidated in the last 24h on OKX BTC-USDT perp (OKX only keeps ~24h of liquidations)."""
+    base = "https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&instFamily=BTC-USDT&state=filled&limit=100"
+    cutoff, after, total = (time.time() - 86400) * 1000, None, 0.0
+    while True:
+        d = get_json(base + (f"&after={after}" if after else ""))["data"]
+        details = d[0]["details"] if d else []
+        if not details:
+            break
+        for x in details:
+            if int(x["ts"]) >= cutoff:
+                total += float(x["sz"]) * OKX_BTC_CONTRACT
+        after = details[-1]["ts"]
+        if int(after) < cutoff:
+            break
+        time.sleep(0.2)
+    return [[time.time(), None, None, None, total]], "economic"
+
+
+def fetch(source):
+    if source == "coinmetrics:btc_mvrv":
+        return coinmetrics_mvrv()
+    if source == "cmc:altseason":
+        return cmc_altseason()
+    if source == "calc:bitfinex_premium":
+        return bitfinex_premium()
+    if source == "calc:btc_vwap_prem":
+        return btc_vwap_prem()
+    if source == "okx:btc_cvd":
+        return okx_btc_cvd()
+    if source.startswith("binanceus:btc_"):
+        return binance_us_book(source.removeprefix("binanceus:btc_"))
+    if source == "okx:btc_liq_24h":
+        return okx_btc_liq_24h()
+    bars, typ = tv_bars(source)
+    if bars[-1][0] % 86400 == 0 and typ not in ("economic", "fundamental"):
+        # 24/7 market on UTC days -> rebuild on US-Eastern days
+        bars = et_daily(tv_bars(source, n=HOURS, tf="60")[0])
+    return bars, typ
+
+
+# ---------- metrics ----------
+
+def pct(a, b):
+    return (a - b) / abs(b) * 100 if b else None
+
+
+def row(bars, typ):
+    closes = [b[4] for b in bars]
+    _, o, h, l, c = bars[-1][:5]
+    v = bars[-1][5] if len(bars[-1]) > 5 else None
+    ma = lambda n: sum(closes[-n:]) / n if len(closes) >= n else None
+    ma9, ma26 = ma(9), ma(26)
+    nz = lambda x, b: b[4] if x is None else x
+    pca = pca_ri([nz(b[1], b) for b in bars], [nz(b[2], b) for b in bars], [nz(b[3], b) for b in bars], closes,
+                 [b[5] if len(b) > 5 and b[5] is not None else float("nan") for b in bars]) if len(bars) > 1 else None
+    return {
+        "Close": c,
+        "%Change": pct(c, closes[-2]) if len(closes) > 1 else None,
+        "Open": o, "High": h, "Low": l,
+        "Volume(USD)": v * c if v and typ not in NO_VOLUME_TYPES else None,
+        "vs MA9 %": pct(c, ma9) if ma9 else None,
+        "vs MA26 %": pct(c, ma26) if ma26 else None,
+        "PCA-RI": pca,
+    }
+
+
+def fmt(key, x):
+    if x is None:
+        return "-"
+    if isinstance(x, str):
+        return x
+    if key.endswith("%") or key == "%Change":
+        return f"{x:+.2f}%"
+    for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M")):
+        if abs(x) >= div:
+            return f"{x / div:.2f}{suf}"
+    if abs(x) >= 100:
+        return f"{x:,.2f}"
+    return f"{x:.4g}" if abs(x) >= 0.01 else f"{x:.6f}"
+
+
+# ---------- symbols / rss ----------
+
+def load_symbols(path="symbols.txt"):
+    sections, cur = {}, "default"
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = line[1:-1]
+            continue
+        label, _, src = line.rpartition("=")
+        sections.setdefault(cur, []).append((label.strip(), src.strip()))
+    return sections
+
+
+def build_html(results):
+    all_cols = ["Close", "%Change", "Open", "High", "Low", "Volume(USD)", "vs MA9 %", "vs MA26 %", "PCA-RI"]
+    td = "border:1px solid #ccc;padding:3px 6px;"
+
+    def cell(c, x):
+        color = ""
+        if "%" in c and isinstance(x, float):
+            color = "color:#0a7d32;" if x > 0 else "color:#c62828;" if x < 0 else ""
+        elif c == "PCA-RI" and x is not None:
+            color = "color:#0a7d32;" if x < 25 else "color:#c62828;" if x > 75 else ""
+        return f"<td style='{td}text-align:right;{color}'>{fmt(c, x)}</td>"
+
+    out = []
+    for section, rows in results.items():
+        has_vol = any(r and r["Volume(USD)"] is not None for _, r in rows)
+        cols = [c for c in all_cols if has_vol or c != "Volume(USD)"]
+        out.append(f"<h3 style='font-family:Arial,sans-serif'>{html.escape(section)}</h3>"
+                   "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>")
+        out.append("<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in ["Name", *cols]) + "</tr>")
+        for label, r in rows:
+            cells = "".join(cell(c, r.get(c)) for c in cols) if r else f"<td style='{td}' colspan='{len(cols)}'>error</td>"
+            out.append(f"<tr><td style='{td}'>{html.escape(label)}</td>{cells}</tr>")
+        out.append("</table>")
+    return "\n".join(out)
+
+
+CONGRESS_URL = "https://www.kadoa.com/congress/data/trades.json"  # data behind kadoa.com/congress/trades
+CONGRESS_STATE = Path("docs/congress_state.json")
+
+
+def congress_delta(today):
+    """New filings by Filed date: unseen trades filed on/after the latest Filed date of the previous run.
+    First run: filed since Monday of the current week. Re-running the same day gives the same list."""
+    rows = get_json(CONGRESS_URL)
+    st = json.loads(CONGRESS_STATE.read_text()) if CONGRESS_STATE.exists() else None
+    if st and st["day"] == today:  # same-day rerun: keep today's baseline
+        base, since = set(st["base"]), st["base_since"]
+    elif st:  # new day
+        base, since = set(st["ids"]), st["max_filed"]
+    else:  # first run: this week
+        d = date.fromisoformat(today)
+        base, since = set(), (d - timedelta(days=d.weekday())).isoformat()
+    new = [r for r in rows if r["id"] not in base and (r["filing_date"] or "") >= since]
+    new.sort(key=lambda r: (r["filing_date"] or "", r["transaction_date"] or ""), reverse=True)
+    return new, {"day": today, "base": sorted(base), "base_since": since,
+                 "ids": sorted(r["id"] for r in rows), "max_filed": max(r["filing_date"] or "" for r in rows)}
+
+
+def congress_html(trades):
+    td = "border:1px solid #ccc;padding:2px 5px;"
+    cols = ["Filer", "Ticker", "Asset", "Side", "Amount", "Traded", "Filed", "Lag", "vs SPY", "Source"]
+    out = [f"<h3 style='font-family:Arial,sans-serif'>congress trades (new: {len(trades)})</h3>",
+           "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
+           "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
+    for r in trades:
+        if r["branch"] == "congress":
+            who = f"{(r['chamber'] or '').title()} {r['party'] or ''}-{r['state'] or ''}"
+        else:
+            who = r["agency"] or r["branch"] or ""
+        owner = f" ({r['owner']})" if r["owner"] not in (None, "Self") else ""
+        side = r["transaction_type"] or ""
+        color = "color:#0a7d32;" if side.startswith("Purchase") else "color:#c62828;" if side.startswith("Sale") else ""
+        ex = r["excess_since"]
+        vs = "-" if ex is None else f"{ex:+.1f}%"
+        vs_color = "" if ex is None else "color:#0a7d32;" if ex > 0 else "color:#c62828;"
+        src = f"<a href='{html.escape(r['doc_url'])}'>doc</a>" if r["doc_url"] else ""
+        cells = [html.escape(f"{r['filer_name']}{owner}, {who}"), html.escape(r["ticker"] or "-"),
+                 html.escape((r["asset_name"] or "")[:60]), f"<span style='{color}'>{html.escape(side)}</span>",
+                 html.escape(r["amount_range_label"] or ""), r["transaction_date"] or "", r["filing_date"] or "",
+                 f"{r['days_to_file']}d" if r["days_to_file"] is not None else "",
+                 f"<span style='{vs_color}'>{vs}</span>", src]
+        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (0, 2) else 'white-space:nowrap;'}'>{c}</td>"
+                                    for i, c in enumerate(cells)) + "</tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
+def write_feed(path, name, description, now):
+    guid = f"{path.stem}-" + now.strftime("%Y-%m-%d")
+    old = []
+    if path.exists():
+        old = [i for i in ET.parse(path).getroot().iter("item") if i.findtext("guid") != guid]
+    rss = ET.Element("rss", version="2.0")
+    ch = ET.SubElement(rss, "channel")
+    ET.SubElement(ch, "title").text = f"trade2rss {name}"
+    ET.SubElement(ch, "link").text = "https://github.com/"
+    ET.SubElement(ch, "description").text = f"Daily {name}"
+    ET.SubElement(ch, "lastBuildDate").text = format_datetime(now)
+    item = ET.SubElement(ch, "item")
+    ET.SubElement(item, "title").text = f"{name.capitalize()} " + now.strftime("%Y-%m-%d")
+    ET.SubElement(item, "guid", isPermaLink="false").text = guid
+    ET.SubElement(item, "pubDate").text = format_datetime(now)
+    ET.SubElement(item, "description").text = description
+    ch.extend(old[:MAX_ITEMS - 1])
+    path.parent.mkdir(exist_ok=True)
+    ET.ElementTree(rss).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def main():
+    results, ok = {}, 0
+    for section, items in load_symbols().items():
+        results[section] = []
+        for label, src in items:
+            try:
+                try:
+                    data = fetch(src)
+                except Exception:  # one retry for transient network errors
+                    time.sleep(3)
+                    data = fetch(src)
+                r = row(*data)
+                ok += 1
+                print(f"ok: {label}")
+            except Exception as e:
+                r = None
+                print(f"FAIL: {label} ({src}): {e}", file=sys.stderr)
+            results[section].append((label, r))
+    now = datetime.now(EASTERN)
+    write_feed(FEED, "trade report", build_html(results), now)
+    print(f"wrote {FEED}: {ok} symbols ok")
+    try:
+        trades, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
+        write_feed(CONGRESS_FEED, "congress trades", congress_html(trades), now)
+        CONGRESS_STATE.write_text(json.dumps(congress_state))  # save only after the feed is written
+        print(f"wrote {CONGRESS_FEED}: {len(trades)} new trades")
+    except Exception as e:
+        print(f"FAIL: congress trades: {e}", file=sys.stderr)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

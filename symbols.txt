@@ -1,0 +1,72 @@
+# Format:  Label = SOURCE
+#   SOURCE is a TradingView symbol or spread expression (e.g. NASDAQ:QQQ, A-B),
+#   or  coinmetrics:btc_mvrv / cmc:altseason / calc:bitfinex_premium / calc:btc_vwap_prem / okx:btc_cvd / okx:btc_liq_24h /
+#       binanceus:btc_spread / binanceus:btc_imbalance / binanceus:btc_vwap_prem
+# Lines in [brackets] start a new section. Lines starting with # are ignored.
+
+[metrics]
+MAHQ-MALQ (Nasdaq new highs - new lows) = INDEX:MAHQ-INDEX:MALQ
+Crypto Stablecoins Market Cap $ = CRYPTOCAP:STABLE.C
+S&P 500 Above 50-Day MA % = INDEX:S5FI
+S&P 500 Above 100-Day MA % = INDEX:S5OH
+S&P 500 Above 200-Day MA % = INDEX:S5TH
+USDCNY = FX_IDC:USDCNY
+USDJPY = FX_IDC:USDJPY
+Altcoin Season Index = cmc:altseason
+CBOE Total Put/Call Ratio = USI:PCC
+BTC ETF Net Flow (BTC) = GLASSNODE:BTC_TOTAL_USSPOTETFFLOWS
+BTC MVRV = coinmetrics:btc_mvrv
+US High Yield OAS (BAMLH0A0HYM2) = FRED:BAMLH0A0HYM2
+BITFINEX Premium (BFX - avg(Binance,Coinbase)) = calc:bitfinex_premium
+BTC Open Interest (Binance perp, BTC) = BINANCE:BTCUSDT.P_OI
+BTC CVD (OKX perp daily net taker vol, BTC, UTC day) = okx:btc_cvd
+BTC Liquidations 24h (OKX perp, BTC, at run time) = okx:btc_liq_24h
+BTC Bid-Ask Spread % (Binance.US top-5 book, at run time) = binanceus:btc_spread
+BTC Order Book Imbalance (Binance.US top-5 book, at run time) = binanceus:btc_imbalance
+BTC OB VWAP Prem % (Binance.US top-5 book, at run time) = binanceus:btc_vwap_prem
+BTC VWAP Prem % (Binance perp, day close vs day VWAP) = calc:btc_vwap_prem
+
+[etf]
+QQQ = NASDAQ:QQQ
+SPY = AMEX:SPY
+SOXL = AMEX:SOXL
+FNGU = AMEX:FNGU
+NAIL = AMEX:NAIL
+LABU = AMEX:LABU
+CQQQ = AMEX:CQQQ
+LAZR = AMEX:LAZR
+BWET = AMEX:BWET
+GLL = AMEX:GLL
+GUSH = AMEX:GUSH
+VIX = TVC:VIX
+BKX = NASDAQ:BKX
+
+[stock-US]
+PLTR = NASDAQ:PLTR
+NVDA = NASDAQ:NVDA
+NET = NYSE:NET
+CVNA = NYSE:CVNA
+CRWD = NASDAQ:CRWD
+TSLA = NASDAQ:TSLA
+RDDT = NYSE:RDDT
+ISRG = NASDAQ:ISRG
+NFLX = NASDAQ:NFLX
+JMIA = NYSE:JMIA
+PANW = NASDAQ:PANW
+
+[stock-nonUS]
+SZ399006 (ChiNext) = SZSE:399006
+
+[crypto (Binance USDT perps, US Eastern day)]
+HYPE = BINANCE:HYPEUSDT.P
+BTC = BINANCE:BTCUSDT.P
+VVV = BINANCE:VVVUSDT.P
+ETH = BINANCE:ETHUSDT.P
+SOL = BINANCE:SOLUSDT.P
+LINK = BINANCE:LINKUSDT.P
+SUI = BINANCE:SUIUSDT.P
+BNB = BINANCE:BNBUSDT.P
+ANT = BINANCE:ANTUSDT.P
+SPCX = BINANCE:SPCXUSDT.P
+NVDA = BINANCE:NVDAUSDT.P
+SOXL = BINANCE:SOXLUSDT.P
