@@ -490,14 +490,14 @@ def etf_flows(today):
     for asset in ("BTC", "ETH"):
         usd = [b[4] for b in tv_bars(f"GLASSNODE:{asset}_TOTAL_USSPOTETFFLOWSUSD", n=60)[0] if b[4]]  # 0 = holiday
         coin = [b[4] for b in tv_bars(f"GLASSNODE:{asset}_TOTAL_USSPOTETFFLOWS", n=60)[0] if b[4]]
-        last, prev, s5, a20, rt, stk = flow_stats(usd, 5, 20)
-        crow.append([f"{asset} spot ETFs (Glassnode)", last, (f"{coin[-1]:+,.0f} {asset}", coin[-1]),
-                     prev, s5, a20, ratio(rt), stk])
+        last, prev, s5, a20, rt, stk = flow_stats(coin, 5, 20)  # comparisons in coin units
+        c = lambda x: None if x is None else (f"{x:+,.0f} {asset}", x)
+        crow.append([f"{asset} spot ETFs (Glassnode)", usd[-1], c(last), c(prev), c(s5), c(a20), ratio(rt), stk])
     for key, label in (("HYPE", "HYPE ETFs (HYPG+BHYP+THYP)"), ("Total", f"Total all US crypto ETFs ({len(crypto)})")):
         last, prev, s5, a20, rt, stk = flow_stats([e[key] for e in daily], 5, 20)
         crow.append([label, last, None, prev, s5, a20, ratio(rt), stk])
-    out = [table("etf-flows crypto (daily, previous US trading day)",
-                 ["Name", "Net Flow (USD)", "Net Flow (coin)", "Prev Day", "5D Sum", "20D Avg", "vs 20D Avg", "Streak (days)"],
+    out = [table("etf-flows crypto (daily, previous US trading day; HYPE / Total comparisons in USD)",
+                 ["Name", "Net Flow (USD)", "Net Flow (coin)", "Prev Day (coin)", "5D Sum (coin)", "20D Avg (coin)", "vs 20D Avg", "Streak (days)"],
                  crow)]
 
     wk = weekly[-1] if weekly else None
