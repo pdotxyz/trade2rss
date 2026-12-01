@@ -367,6 +367,164 @@ def write_feed(path, name, description, now):
     ET.ElementTree(rss).write(path, encoding="utf-8", xml_declaration=True)
 
 
+# ---------- ETF flows ----------
+
+ETF_STATE = Path("docs/etf_flows_state.json")
+EQUITY = "c05f85d35d1cd0be6ebb2af4be16e06a"  # TradingView scanner asset_class ids
+CRYPTO = "1af0389838508d7016a9841eb6273962"
+HYPE_ETFS = {"HYPG", "BHYP", "THYP"}
+BIG_ETFS = ["VOO", "IVV", "SPY", "VTI", "QQQ"]
+
+
+def scan_etfs():
+    """All US ETFs from TradingView's screener: {symbol: [name, asset_class, aum, ytd_flow]}."""
+    req = urllib.request.Request(
+        "https://scanner.tradingview.com/america/scan", headers={"User-Agent": "trade2rss/1.0"},
+        data=json.dumps({"filter": [{"left": "typespecs", "operation": "has", "right": ["etf"]}],
+                         "columns": ["name", "asset_class", "aum", "fund_flows.YTD"], "range": [0, 20000]}).encode())
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return {x["s"]: [*x["d"][:3], None if x["d"][3] is None else round(x["d"][3])]  # whole USD keeps state small
+                for x in json.load(r)["data"]}
+
+
+def ytd_delta(now, base, syms):
+    """Flow between two runs = change in YTD flow, summed over syms (None if no overlap)."""
+    xs = [now[s] - base[s] for s in syms if now.get(s) is not None and base.get(s) is not None]
+    return sum(xs) if xs else None
+
+
+def flow_stats(vals, n_sum, n_avg):
+    """vals oldest->newest (None = unknown). Returns last, prev, sum of n_sum, avg of n_avg, last/avg, streak."""
+    v = [x for x in vals if x is not None]
+    if not v:
+        return [None] * 6
+    s_sum = sum(v[-n_sum:]) if len(v) >= n_sum else None
+    avg = sum(v[-n_avg:]) / n_avg if len(v) >= n_avg else None
+    streak = 0
+    for x in reversed(v):
+        if x == 0 or (streak and (x > 0) != (streak > 0)):
+            break
+        streak += 1 if x > 0 else -1
+    return [v[-1], v[-2] if len(v) > 1 else None, s_sum, avg,
+            v[-1] / abs(avg) if avg else None, f"{streak:+d}" if streak else None]
+
+
+def money(x):
+    if x is None:
+        return "-"
+    for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if abs(x) >= div:
+            return f"{x / div:+,.2f}{suf}"
+    return f"{x:+,.0f}"
+
+
+def etf_flows(today):
+    """Returns (html, new_state). Crypto: daily; US equity: weekly (Monday's run closes the previous week)."""
+    st = json.loads(ETF_STATE.read_text()) if ETF_STATE.exists() else {}
+    rerun = st.get("day") == today
+    etfs = scan_etfs()
+    ytd = {s: d[3] for s, d in etfs.items()}
+    name = {s: d[0] for s, d in etfs.items()}
+    aum = {s: d[2] for s, d in etfs.items()}
+    crypto = [s for s, d in etfs.items() if d[1] == CRYPTO]
+    hype = [s for s in crypto if name[s] in HYPE_ETFS]
+    equity = [s for s, d in etfs.items() if d[1] == EQUITY]
+    big = {name[s]: s for s in etfs if name[s] in BIG_ETFS}
+    same_year = lambda d: d and d[:4] == today[:4]
+
+    # crypto, daily: change in YTD flow since the previous run's snapshot
+    cb = st.get("crypto_base") if rerun else st.get("crypto_now")
+    daily = [e for e in st.get("daily", []) if e["day"] != today]
+    if cb and same_year(cb["day"]):
+        e = {"day": today, "HYPE": ytd_delta(ytd, cb["ytd"], hype), "Total": ytd_delta(ytd, cb["ytd"], crypto)}
+        if e["HYPE"] or e["Total"]:  # skip runs with no new data (weekend / holiday)
+            daily.append(e)
+    crypto_now = {"day": today, "ytd": {s: ytd[s] for s in crypto}}
+
+    # US equity, weekly: first run of a new ISO week closes the week since the previous week's base
+    iso = lambda d: date.fromisoformat(d).isocalendar()[:2]
+    wb = st.get("week_base")
+    weekly, wf, wf_prev = st.get("weekly", []), st.get("week_flows", {}), st.get("week_flows_prev", {})
+    new_week = not wb or wb["day"] == today or iso(wb["day"]) != iso(today)
+    if new_week:
+        base = st.get("week_prev_base") if wb and wb["day"] == today else wb
+        if wb and wb["day"] != today:
+            wf_prev = wf
+        weekly, wf = [w for w in weekly if w["day"] != today], {}
+        if base and same_year(base["day"]):
+            wf = {s: ytd[s] - base["ytd"][s] for s in ytd
+                  if ytd[s] is not None and base["ytd"].get(s) is not None}
+            rows = {"Total all US ETFs": sum(wf.values()),
+                    "Total US equity ETFs": sum(wf.get(s, 0) for s in equity),
+                    **{n: wf.get(s) for n, s in big.items()}}
+            weekly.append({"day": today, "from": base["day"], "rows": rows})
+        wb_new, wpb = {"day": today, "ytd": ytd}, base
+    else:
+        wb_new, wpb = wb, st.get("week_prev_base")
+
+    td = "border:1px solid #ccc;padding:3px 6px;"
+    color = lambda x: "" if not isinstance(x, (int, float)) else "color:#0a7d32;" if x > 0 else "color:#c62828;" if x < 0 else ""
+
+    def table(title, cols, rows):
+        out = [f"<h3 style='font-family:Arial,sans-serif'>{html.escape(title)}</h3>"
+               "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
+               "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
+        for r in rows:
+            if isinstance(r, str):  # sub-heading row
+                out.append(f"<tr><td style='{td}background:#fafafa' colspan='{len(cols)}'><b>{html.escape(r)}</b></td></tr>")
+                continue
+            cells = [f"<td style='{td}'>{html.escape(r[0])}</td>"]
+            for x in r[1:]:
+                txt = x if isinstance(x, str) else "-" if x is None else x[0] if isinstance(x, tuple) else money(x)
+                c = color(x[1]) if isinstance(x, tuple) else color(x) if not isinstance(x, str) else \
+                    color(int(x)) if x.lstrip("+-").isdigit() else ""
+                cells.append(f"<td style='{td}text-align:right;{c}'>{txt}</td>")
+            out.append("<tr>" + "".join(cells) + "</tr>")
+        out.append("</table>")
+        return "\n".join(out)
+
+    ratio = lambda x: None if x is None else (f"{x:+.1f}x", x)
+    pct_aum = lambda f, a: None if f is None or not a else (f"{f / a * 100:+.2f}%", f)
+
+    crow = []
+    for asset in ("BTC", "ETH"):
+        usd = [b[4] for b in tv_bars(f"GLASSNODE:{asset}_TOTAL_USSPOTETFFLOWSUSD", n=60)[0] if b[4]]  # 0 = holiday
+        coin = [b[4] for b in tv_bars(f"GLASSNODE:{asset}_TOTAL_USSPOTETFFLOWS", n=60)[0] if b[4]]
+        last, prev, s5, a20, rt, stk = flow_stats(usd, 5, 20)
+        crow.append([f"{asset} spot ETFs (Glassnode)", last, (f"{coin[-1]:+,.0f} {asset}", coin[-1]),
+                     prev, s5, a20, ratio(rt), stk])
+    for key, label in (("HYPE", "HYPE ETFs (HYPG+BHYP+THYP)"), ("Total", f"Total all US crypto ETFs ({len(crypto)})")):
+        last, prev, s5, a20, rt, stk = flow_stats([e[key] for e in daily], 5, 20)
+        crow.append([label, last, None, prev, s5, a20, ratio(rt), stk])
+    out = [table("etf-flows crypto (daily, previous US trading day)",
+                 ["Name", "Net Flow (USD)", "Net Flow (coin)", "Prev Day", "5D Sum", "20D Avg", "vs 20D Avg", "Streak (days)"],
+                 crow)]
+
+    wk = weekly[-1] if weekly else None
+    erow = []
+    for label in ["Total all US ETFs", "Total US equity ETFs", *BIG_ETFS]:
+        last, prev, s4, a13, rt, stk = flow_stats([w["rows"].get(label) for w in weekly], 4, 13)
+        if wk and wk["rows"].get(label) is None:
+            last = None
+        a = sum(aum[s] or 0 for s in etfs) if label.startswith("Total all") else \
+            sum(aum[s] or 0 for s in equity) if label.startswith("Total") else aum.get(big.get(label))
+        erow.append([label, last, prev, s4, a13, ratio(rt), stk, a and (money(a).lstrip("+"), 0), pct_aum(last, a)])
+    if wf:
+        top = sorted(wf, key=wf.get)
+        mover = lambda s: [name[s], wf[s], wf_prev.get(s), None, None, None, None,
+                           aum[s] and (money(aum[s]).lstrip("+"), 0), pct_aum(wf[s], aum[s])]
+        erow += ["Top 5 inflows", *[mover(s) for s in reversed(top[-5:])],
+                 "Top 5 outflows", *[mover(s) for s in top[:5]]]
+    period = f"{wk['from']} -> {wk['day']} runs" if wk else "builds after the first full week"
+    cols = ["Name", "Week Flow", "Prev Week", "4W Sum", "13W Avg", "vs 13W Avg", "Streak (wks)", "AUM", "Flow % AUM"]
+    out.append(table(f"etf-flows US (weekly, {period})", cols, erow))
+
+    new_state = {"day": today, "crypto_base": cb, "crypto_now": crypto_now, "daily": daily[-60:],
+                 "week_base": wb_new, "week_prev_base": wpb, "weekly": weekly[-26:],
+                 "week_flows": wf, "week_flows_prev": wf_prev}
+    return "\n".join(out), new_state
+
+
 def main():
     results, ok = {}, 0
     for section, items in load_symbols().items():
@@ -386,7 +544,15 @@ def main():
                 print(f"FAIL: {label} ({src}): {e}", file=sys.stderr)
             results[section].append((label, r))
     now = datetime.now(EASTERN)
-    write_feed(FEED, "trade report", build_html(results), now)
+    body, etf_state = build_html(results), None
+    try:
+        flows_html, etf_state = etf_flows(now.strftime("%Y-%m-%d"))
+        body += "\n" + flows_html
+    except Exception as e:
+        print(f"FAIL: etf flows: {e}", file=sys.stderr)
+    write_feed(FEED, "trade report", body, now)
+    if etf_state:
+        ETF_STATE.write_text(json.dumps(etf_state))  # save only after the feed is written
     print(f"wrote {FEED}: {ok} symbols ok")
     try:
         trades, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
