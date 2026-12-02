@@ -347,10 +347,11 @@ def congress_html(trades):
 
 
 def write_feed(path, name, description, now):
-    guid = f"{path.stem}-" + now.strftime("%Y-%m-%d")
+    day = f"{path.stem}-" + now.strftime("%Y-%m-%d")
+    guid = day + now.strftime("-%H%M")  # new guid per run so readers alert on reruns; one item per day kept
     old = []
     if path.exists():
-        old = [i for i in ET.parse(path).getroot().iter("item") if i.findtext("guid") != guid]
+        old = [i for i in ET.parse(path).getroot().iter("item") if not (i.findtext("guid") or "").startswith(day)]
     rss = ET.Element("rss", version="2.0")
     ch = ET.SubElement(rss, "channel")
     ET.SubElement(ch, "title").text = f"trade2rss {name}"
