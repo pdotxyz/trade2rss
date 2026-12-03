@@ -413,9 +413,29 @@ def f13_delta(today):
     return new, {"day": today, "base": base, "seen": seen}
 
 
+def cusip_tickers(cusips):
+    """{cusip: ticker} via OpenFIGI (free, no key: 10 ids per request, 25 requests/min). Missing on failure."""
+    out = {}
+    for i in range(0, len(cusips), 10):
+        chunk = cusips[i:i + 10]
+        body = json.dumps([{"idType": "ID_CINS" if c[0].isalpha() else "ID_CUSIP", "idValue": c, "exchCode": "US"}
+                           for c in chunk]).encode()  # CINS = CUSIP of a non-US issuer (starts with a letter)
+        req = urllib.request.Request("https://api.openfigi.com/v3/mapping", data=body,
+                                     headers={"Content-Type": "application/json", "User-Agent": "trade2rss/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                res = json.load(r)
+        except Exception as e:
+            print(f"FAIL: OpenFIGI tickers: {e}", file=sys.stderr)
+            break
+        out |= {c: r["data"][0]["ticker"] for c, r in zip(chunk, res) if r.get("data")}
+        time.sleep(2.5)
+    return out
+
+
 def f13_html(new):
     td = "border:1px solid #ccc;padding:2px 5px;"
-    cols = ["Action", "Issuer", "Class", "Shares", "Chg", "Value", "% port", "Flow"]
+    cols = ["Action", "Ticker", "Issuer", "Class", "Shares", "Chg", "Value", "% port", "Flow"]
     out = [f"<h3 style='font-family:Arial,sans-serif'>13F filings (new: {len(new)})</h3>"]
     for cik, label, (acc, filed, period), prev in new:
         cur = f13_holdings(cik, acc)
@@ -429,19 +449,21 @@ def f13_html(new):
                 continue
             price = c[3] / c[2] if c and c[2] else (o[3] / o[2] if o[2] else 0)
             act = "NEW" if not o else "EXIT" if not c else "ADD" if sh > sh0 else "TRIM"
-            rows.append(((sh - sh0) * price, act, c or o, k[1], sh, sh0))
+            rows.append(((sh - sh0) * price, act, c or o, k[1], sh, sh0, k[0]))
         rows.sort(key=lambda x: -abs(x[0]))
+        tickers = cusip_tickers(sorted({r[6] for r in rows[:F13_ROWS]}))
         link = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/"
         out.append(f"<p style='font-family:Arial,sans-serif;font-size:13px'><b>{html.escape(label)}</b> - "
                    f"period {period}, filed {filed}, {money(total).lstrip('+')}, {len(cur)} positions, "
                    f"{len(rows)} changed (top {min(len(rows), F13_ROWS)}) <a href='{link}'>filing</a></p>")
         out += ["<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
                 "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
-        for flow, act, h, pc, sh, sh0 in rows[:F13_ROWS]:
+        for flow, act, h, pc, sh, sh0, cusip in rows[:F13_ROWS]:
             color = "color:#0a7d32;" if flow > 0 else "color:#c62828;"
             chg = "" if act in ("NEW", "EXIT") else f"{(sh - sh0) / sh0 * 100:+.0f}%"
             val = h[3] if act != "EXIT" else 0
-            cells = [f"<span style='{color}'>{act}</span>", html.escape(h[0]), html.escape(pc or h[1]),
+            tk = f"${tickers[cusip]}" if cusip in tickers else ""
+            cells = [f"<span style='{color}'>{act}</span>", html.escape(tk), html.escape(h[0]), html.escape(pc or h[1]),
                      f"{sh:,.0f}", chg, money(val).lstrip("+"), f"{val / total * 100:.1f}%",
                      f"<span style='{color}'>{money(flow)}</span>"]
             out.append("<tr>" + "".join(f"<td style='{td}white-space:nowrap;'>{c}</td>" for c in cells) + "</tr>")
