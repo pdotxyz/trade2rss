@@ -346,6 +346,107 @@ def congress_html(trades):
     return "\n".join(out)
 
 
+# ---------- 13F filings (SEC EDGAR) ----------
+
+F13_STATE = Path("docs/13f_state.json")
+SEC_UA = "trade2rss wtfdflj1eqmzuh367pn3@kill-the-newsletter.com"  # SEC requires a contact email in the UA
+F13_FUNDS = {  # CIK -> label; Renaissance (1037389) left out: thousands of quant positions
+    1510387: "Joel Greenblatt (Gotham)",
+    1029160: "George Soros (Soros Fund Mgmt)",
+    1603466: "Steve Cohen (Point72)",
+    1536411: "Stan Druckenmiller (Duquesne)",
+    1709323: "Li Lu (Himalaya)",
+    1656456: "David Tepper (Appaloosa)",
+    1036325: "Shelby/Chris Davis (Davis Advisers)",
+    732905: "Tweedy, Browne",
+    1649339: "Michael Burry (Scion)",
+}
+F13_ROWS = 15  # biggest changes shown per fund
+
+
+def sec_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": SEC_UA})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = r.read()
+    time.sleep(0.2)  # SEC limit: 10 requests/s
+    return data
+
+
+def f13_holdings(cik, acc):
+    """{(cusip, put/call): [issuer, class, shares, value $]} from a filing's information table."""
+    d = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/"
+    files = json.loads(sec_get(d + "index.json"))["directory"]["item"]
+    name = next(f["name"] for f in files if f["name"].endswith(".xml") and f["name"] != "primary_doc.xml")
+    out = {}
+    for t in ET.fromstring(sec_get(d + name)).iter():
+        if not t.tag.endswith("}infoTable"):
+            continue
+        g = {c.tag.split("}")[1]: (c.text or "").strip() for c in t.iter()}
+        k = (g["cusip"], g.get("putCall", "").upper())
+        h = out.setdefault(k, [g["nameOfIssuer"], g["titleOfClass"], 0, 0])
+        h[2] += float(g["sshPrnamt"])
+        h[3] += float(g["value"])
+    prices = sorted(h[3] / h[2] for h in out.values() if h[2])
+    if prices and prices[len(prices) // 2] < 0.5:  # some filers still report value in $ thousands
+        for h in out.values():
+            h[3] *= 1000
+    return out
+
+
+def f13_delta(today):
+    """New 13F-HR filings since the previous run's day, each diffed against the fund's prior 13F-HR.
+    A fund seen for the first time is only recorded. Re-running the same day gives the same list."""
+    st = json.loads(F13_STATE.read_text()) if F13_STATE.exists() else {}
+    base = st.get("base", {}) if st.get("day") == today else st.get("seen", {})
+    seen, new = {}, []
+    for cik, label in F13_FUNDS.items():
+        r = json.loads(sec_get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json"))["filings"]["recent"]
+        fs = [(r["accessionNumber"][i], r["filingDate"][i], r["reportDate"][i])
+              for i, f in enumerate(r["form"]) if f == "13F-HR"]
+        if not fs:
+            continue
+        seen[str(cik)] = fs[0][0]
+        if str(cik) in base and base[str(cik)] != fs[0][0]:
+            new.append((cik, label, fs[0], fs[1] if len(fs) > 1 else None))
+    return new, {"day": today, "base": base, "seen": seen}
+
+
+def f13_html(new):
+    td = "border:1px solid #ccc;padding:2px 5px;"
+    cols = ["Action", "Issuer", "Class", "Shares", "Chg", "Value", "% port", "Flow"]
+    out = [f"<h3 style='font-family:Arial,sans-serif'>13F filings (new: {len(new)})</h3>"]
+    for cik, label, (acc, filed, period), prev in new:
+        cur = f13_holdings(cik, acc)
+        old = f13_holdings(cik, prev[0]) if prev else {}
+        total = sum(h[3] for h in cur.values()) or 1
+        rows = []
+        for k in cur.keys() | old.keys():
+            c, o = cur.get(k), old.get(k)
+            sh, sh0 = (c[2] if c else 0), (o[2] if o else 0)
+            if sh == sh0:
+                continue
+            price = c[3] / c[2] if c and c[2] else (o[3] / o[2] if o[2] else 0)
+            act = "NEW" if not o else "EXIT" if not c else "ADD" if sh > sh0 else "TRIM"
+            rows.append(((sh - sh0) * price, act, c or o, k[1], sh, sh0))
+        rows.sort(key=lambda x: -abs(x[0]))
+        link = f"https://www.sec.gov/Archives/edgar/data/{cik}/{acc.replace('-', '')}/"
+        out.append(f"<p style='font-family:Arial,sans-serif;font-size:13px'><b>{html.escape(label)}</b> - "
+                   f"period {period}, filed {filed}, {money(total).lstrip('+')}, {len(cur)} positions, "
+                   f"{len(rows)} changed (top {min(len(rows), F13_ROWS)}) <a href='{link}'>filing</a></p>")
+        out += ["<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
+                "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
+        for flow, act, h, pc, sh, sh0 in rows[:F13_ROWS]:
+            color = "color:#0a7d32;" if flow > 0 else "color:#c62828;"
+            chg = "" if act in ("NEW", "EXIT") else f"{(sh - sh0) / sh0 * 100:+.0f}%"
+            val = h[3] if act != "EXIT" else 0
+            cells = [f"<span style='{color}'>{act}</span>", html.escape(h[0]), html.escape(pc or h[1]),
+                     f"{sh:,.0f}", chg, money(val).lstrip("+"), f"{val / total * 100:.1f}%",
+                     f"<span style='{color}'>{money(flow)}</span>"]
+            out.append("<tr>" + "".join(f"<td style='{td}white-space:nowrap;'>{c}</td>" for c in cells) + "</tr>")
+        out.append("</table>")
+    return "\n".join(out)
+
+
 def write_feed(path, name, description, now):
     day = f"{path.stem}-" + now.strftime("%Y-%m-%d")
     guid = day + now.strftime("-%H%M")  # new guid per run so readers alert on reruns; one item per day kept
@@ -555,13 +656,26 @@ def main():
     if etf_state:
         ETF_STATE.write_text(json.dumps(etf_state))  # save only after the feed is written
     print(f"wrote {FEED}: {ok} symbols ok")
+    parts, states = [], []
     try:
         trades, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
-        write_feed(CONGRESS_FEED, "congress trades", congress_html(trades), now)
-        CONGRESS_STATE.write_text(json.dumps(congress_state))  # save only after the feed is written
-        print(f"wrote {CONGRESS_FEED}: {len(trades)} new trades")
+        parts.append(congress_html(trades))
+        states.append((CONGRESS_STATE, congress_state))
+        print(f"congress: {len(trades)} new trades")
     except Exception as e:
         print(f"FAIL: congress trades: {e}", file=sys.stderr)
+    try:
+        filings, f13_state = f13_delta(now.strftime("%Y-%m-%d"))
+        parts.append(f13_html(filings))
+        states.append((F13_STATE, f13_state))
+        print(f"13F: {len(filings)} new filings")
+    except Exception as e:
+        print(f"FAIL: 13F filings: {e}", file=sys.stderr)
+    if parts:
+        write_feed(CONGRESS_FEED, "congress trades & 13F", "\n".join(parts), now)
+        for path, state in states:  # save only after the feed is written
+            path.write_text(json.dumps(state))
+        print(f"wrote {CONGRESS_FEED}")
     sys.exit(0 if ok else 1)
 
 
