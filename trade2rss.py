@@ -10,6 +10,7 @@ import re
 import string
 import sys
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta
@@ -24,6 +25,7 @@ from pca_ri import pca_ri
 EASTERN = ZoneInfo("America/New_York")
 FEED = Path("docs/trade.xml")
 CONGRESS_FEED = Path("docs/congress.xml")
+NEWS_FEED = Path("docs/news.xml")
 MAX_ITEMS = 30
 NO_VOLUME_TYPES = {"index", "spread", "forex", "economic"}
 
@@ -395,7 +397,7 @@ def f13_holdings(cik, acc):
 
 def f13_delta(today):
     """New 13F-HR filings since the previous run's day, each diffed against the fund's prior 13F-HR.
-    A fund seen for the first time is only recorded. Re-running the same day gives the same list."""
+    A fund seen for the first time reports its latest filing. Re-running the same day gives the same list."""
     st = json.loads(F13_STATE.read_text()) if F13_STATE.exists() else {}
     base = st.get("base", {}) if st.get("day") == today else st.get("seen", {})
     seen, new = {}, []
@@ -406,7 +408,7 @@ def f13_delta(today):
         if not fs:
             continue
         seen[str(cik)] = fs[0][0]
-        if str(cik) in base and base[str(cik)] != fs[0][0]:
+        if base.get(str(cik)) != fs[0][0]:
             new.append((cik, label, fs[0], fs[1] if len(fs) > 1 else None))
     return new, {"day": today, "base": base, "seen": seen}
 
@@ -444,6 +446,83 @@ def f13_html(new):
                      f"<span style='{color}'>{money(flow)}</span>"]
             out.append("<tr>" + "".join(f"<td style='{td}white-space:nowrap;'>{c}</td>" for c in cells) + "</tr>")
         out.append("</table>")
+    return "\n".join(out)
+
+
+# ---------- investor news (Google News RSS, translated to Chinese) ----------
+
+NEWS_STATE = Path("docs/news_state.json")
+NEWS_QUERIES = {  # investor -> (Google News query, word the headline must contain)
+    "Jim Simons": ('"Jim Simons"', "Simons"),
+    "Joel Greenblatt": ('"Joel Greenblatt"', "Greenblatt"),
+    "Jim Rogers": ('"Jim Rogers" (investor OR commodities OR gold) -"Mister Rogers"', "Rogers"),
+    "George Soros": ('"George Soros" (fund OR stake OR investor OR market)', "Soros"),
+    "Rick Guerin": ('"Rick Guerin"', "Guerin"),
+    "Julian Robertson": ('"Julian Robertson" (Tiger OR hedge)', "Robertson"),
+    "Steve Cohen": ('"Steve Cohen" Point72', "Cohen"),
+    "Stan Druckenmiller": ("Druckenmiller", "Druckenmiller"),
+    "Peter Lynch": ('"Peter Lynch" (Fidelity OR Magellan)', "Lynch"),
+    "Li Lu": ('"Li Lu" (Himalaya OR Buffett OR Munger)', "Li Lu"),
+    "Michael Burry": ('"Michael Burry"', "Burry"),
+    "David Tepper": ('"David Tepper" (Appaloosa OR stocks OR market)', "Tepper"),
+    "Michael Steinhardt": ('"Michael Steinhardt" (investor OR hedge OR fund)', "Steinhardt"),
+    "Shelby Davis": ('"Shelby Davis" OR "Davis Advisors"', "Davis"),
+    "Stan Perlmeter": ('"Stan Perlmeter"', "Perlmeter"),
+    "Bruce Kovner": ('"Bruce Kovner"', "Kovner"),
+    "Tweedy, Browne": ('"Tweedy, Browne" OR "Tweedy Browne"', "Tweedy"),
+    "Lou Simpson": ('"Lou Simpson" (GEICO OR investor OR Buffett)', "Simpson"),
+}
+
+
+def to_zh(text):
+    url = "https://translate.googleapis.com/translate_a/single?" + urllib.parse.urlencode(
+        {"client": "gtx", "sl": "en", "tl": "zh-CN", "dt": "t", "q": text})
+    return "".join(seg[0] for seg in get_json(url)[0])
+
+
+def investor_news(today):
+    """One headline per investor from the last 7 days, never repeating one sent on an earlier day.
+    Headline must mention the investor. Re-running the same day gives the same picks."""
+    st = json.loads(NEWS_STATE.read_text()) if NEWS_STATE.exists() else {}
+    picks, empty = [], []
+    for name, (q, word) in NEWS_QUERIES.items():
+        url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+            {"q": q + " when:7d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
+        req = urllib.request.Request(url, headers={"User-Agent": "trade2rss/1.0"})
+        time.sleep(1)  # Google News rate-limits bursts (HTTP 429)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                raw = r.read()
+        except Exception:  # one retry
+            time.sleep(10)
+            with urllib.request.urlopen(req, timeout=20) as r:
+                raw = r.read()
+        items = ET.fromstring(raw).findall("./channel/item")
+        items = [i for i in items if st.get(i.findtext("link"), today) == today
+                 and i.findtext("link") not in {p["link"] for p in picks}
+                 and word.lower() in i.findtext("title").lower()]
+        if not items:
+            empty.append(name)
+            continue
+        it = items[0]
+        src = it.findtext("source") or ""
+        title = it.findtext("title").removesuffix(" - " + src)
+        pub = datetime.strptime(it.findtext("pubDate"), "%a, %d %b %Y %H:%M:%S %Z").strftime("%Y-%m-%d")
+        picks.append({"name": name, "title": title, "zh": to_zh(title), "link": it.findtext("link"), "src": src, "pub": pub})
+    cutoff = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
+    state = {k: v for k, v in st.items() if v >= cutoff} | {p["link"]: st.get(p["link"], today) for p in picks}
+    return picks, empty, state
+
+
+def news_html(picks, empty):
+    f = "font-family:Arial,sans-serif;"
+    out = [f"<h3 style='{f}'>investor news / 投资人新闻 ({len(picks)})</h3>"]
+    for p in picks:
+        out.append(f"<p style='{f}font-size:13px;margin:0 0 10px'><b>{html.escape(p['name'])}</b> "
+                   f"<span style='color:#888'>{p['pub']} · {html.escape(p['src'])}</span><br>"
+                   f"<a href='{html.escape(p['link'])}'>{html.escape(p['title'])}</a><br>{html.escape(p['zh'])}</p>")
+    if empty:
+        out.append(f"<p style='{f}font-size:12px;color:#888'>no new news / 无新消息: {html.escape(', '.join(empty))}</p>")
     return "\n".join(out)
 
 
@@ -676,6 +755,13 @@ def main():
         for path, state in states:  # save only after the feed is written
             path.write_text(json.dumps(state))
         print(f"wrote {CONGRESS_FEED}")
+    try:
+        picks, empty, news_state = investor_news(now.strftime("%Y-%m-%d"))
+        write_feed(NEWS_FEED, "investor news", news_html(picks, empty), now)
+        NEWS_STATE.write_text(json.dumps(news_state))  # save only after the feed is written
+        print(f"wrote {NEWS_FEED}: {len(picks)} investors")
+    except Exception as e:
+        print(f"FAIL: investor news: {e}", file=sys.stderr)
     sys.exit(0 if ok else 1)
 
 
