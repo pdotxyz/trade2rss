@@ -26,6 +26,7 @@ EASTERN = ZoneInfo("America/New_York")
 FEED = Path("docs/trade.xml")
 CONGRESS_FEED = Path("docs/congress.xml")
 NEWS_FEED = Path("docs/news.xml")
+ALERTS_FEED = Path("docs/alerts.xml")
 MAX_ITEMS = 30
 NO_VOLUME_TYPES = {"index", "spread", "forex", "economic"}
 
@@ -536,9 +537,49 @@ def investor_news(today):
     return picks, empty, state
 
 
-def news_html(picks, empty):
+ALERTS_STATE = Path("docs/alerts_state.json")
+ALERTS = {  # topic -> (Google Alerts RSS feed URL, max new items per run; None = all)
+    "CMBS": ("PASTE_FEED_URL", 1),
+    "Twilio": ("PASTE_FEED_URL", 1),
+    "Venice AI": ("PASTE_FEED_URL", 1),
+    "Kevin Durant": ("PASTE_FEED_URL", 1),
+    "Joel Embiid": ("PASTE_FEED_URL", 1),
+    "Machine Learning Search Ranking Job": ("PASTE_FEED_URL", None),
+}
+
+
+def google_alerts(today):
+    """New Google Alerts entries per topic (newest first), never repeating one sent on an earlier day.
+    Re-running the same day gives the same picks."""
+    st = json.loads(ALERTS_STATE.read_text()) if ALERTS_STATE.exists() else {}
+    atom = "{http://www.w3.org/2005/Atom}"
+    picks, empty = [], []
+    for name, (url, limit) in ALERTS.items():
+        req = urllib.request.Request(url, headers={"User-Agent": "trade2rss/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            entries = ET.fromstring(r.read()).findall(atom + "entry")
+        got = []
+        for e in entries:
+            href = e.find(atom + "link").get("href")
+            link = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("url", [href])[0]  # unwrap google.com/url
+            if st.get(link, today) != today or link in {p["link"] for p in picks + got}:
+                continue
+            title = html.unescape(re.sub(r"<[^>]+>", "", e.findtext(atom + "title") or ""))
+            got.append({"name": name, "title": title, "link": link, "src": urllib.parse.urlparse(link).netloc,
+                        "pub": (e.findtext(atom + "published") or "")[:10]})
+        if not got:
+            empty.append(name)
+        for g in got[:limit]:
+            g["zh"] = to_zh(g["title"])
+            picks.append(g)
+    cutoff = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
+    state = {k: v for k, v in st.items() if v >= cutoff} | {p["link"]: st.get(p["link"], today) for p in picks}
+    return picks, empty, state
+
+
+def news_html(picks, empty, heading="investor news / 投资人新闻"):
     f = "font-family:Arial,sans-serif;"
-    out = [f"<h3 style='{f}'>investor news / 投资人新闻 ({len(picks)})</h3>"]
+    out = [f"<h3 style='{f}'>{heading} ({len(picks)})</h3>"]
     for p in picks:
         out.append(f"<p style='{f}font-size:13px;margin:0 0 10px'><b>{html.escape(p['name'])}</b> "
                    f"<span style='color:#888'>{p['pub']} · {html.escape(p['src'])}</span><br>"
@@ -784,6 +825,13 @@ def main():
         print(f"wrote {NEWS_FEED}: {len(picks)} investors")
     except Exception as e:
         print(f"FAIL: investor news: {e}", file=sys.stderr)
+    try:
+        picks, empty, alerts_state = google_alerts(now.strftime("%Y-%m-%d"))
+        write_feed(ALERTS_FEED, "google alerts", news_html(picks, empty, "google alerts / 谷歌快讯"), now)
+        ALERTS_STATE.write_text(json.dumps(alerts_state))  # save only after the feed is written
+        print(f"wrote {ALERTS_FEED}: {len(picks)} items")
+    except Exception as e:
+        print(f"FAIL: google alerts: {e}", file=sys.stderr)
     sys.exit(0 if ok else 1)
 
 
