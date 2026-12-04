@@ -503,12 +503,12 @@ def to_zh(text):
     return "".join(seg[0] for seg in get_json(url)[0])
 
 
-def investor_news(today):
-    """One headline per investor from the last 7 days, never repeating one sent on an earlier day.
-    Headline must mention the investor. Re-running the same day gives the same picks."""
-    st = json.loads(NEWS_STATE.read_text()) if NEWS_STATE.exists() else {}
+def gnews(queries, state_path, today):
+    """One Google News headline per query from the last 7 days, never repeating one sent on an earlier day.
+    Headline must contain the query's word. Re-running the same day gives the same picks."""
+    st = json.loads(state_path.read_text()) if state_path.exists() else {}
     picks, empty = [], []
-    for name, (q, word) in NEWS_QUERIES.items():
+    for name, (q, word) in queries.items():
         url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
             {"q": q + " when:7d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
         req = urllib.request.Request(url, headers={"User-Agent": "trade2rss/1.0"})
@@ -538,43 +538,13 @@ def investor_news(today):
 
 
 ALERTS_STATE = Path("docs/alerts_state.json")
-ALERTS = {  # topic -> (Google Alerts RSS feed URL, max new items per run; None = all)
-    "CMBS": ("PASTE_FEED_URL", 1),
-    "Twilio": ("PASTE_FEED_URL", 1),
-    "Venice AI": ("PASTE_FEED_URL", 1),
-    "Kevin Durant": ("PASTE_FEED_URL", 1),
-    "Joel Embiid": ("PASTE_FEED_URL", 1),
-    "Machine Learning Search Ranking Job": ("PASTE_FEED_URL", None),
+TOPIC_QUERIES = {  # topic -> (Google News query, word the headline must contain)
+    "CMBS": ("CMBS", "CMBS"),
+    "Twilio": ("Twilio", "Twilio"),
+    "Venice AI": ('"Venice AI" OR "Venice.ai"', "Venice"),
+    "Kevin Durant": ('"Kevin Durant"', "Durant"),
+    "Joel Embiid": ('"Joel Embiid"', "Embiid"),
 }
-
-
-def google_alerts(today):
-    """New Google Alerts entries per topic (newest first), never repeating one sent on an earlier day.
-    Re-running the same day gives the same picks."""
-    st = json.loads(ALERTS_STATE.read_text()) if ALERTS_STATE.exists() else {}
-    atom = "{http://www.w3.org/2005/Atom}"
-    picks, empty = [], []
-    for name, (url, limit) in ALERTS.items():
-        req = urllib.request.Request(url, headers={"User-Agent": "trade2rss/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as r:
-            entries = ET.fromstring(r.read()).findall(atom + "entry")
-        got = []
-        for e in entries:
-            href = e.find(atom + "link").get("href")
-            link = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("url", [href])[0]  # unwrap google.com/url
-            if st.get(link, today) != today or link in {p["link"] for p in picks + got}:
-                continue
-            title = html.unescape(re.sub(r"<[^>]+>", "", e.findtext(atom + "title") or ""))
-            got.append({"name": name, "title": title, "link": link, "src": urllib.parse.urlparse(link).netloc,
-                        "pub": (e.findtext(atom + "published") or "")[:10]})
-        if not got:
-            empty.append(name)
-        for g in got[:limit]:
-            g["zh"] = to_zh(g["title"])
-            picks.append(g)
-    cutoff = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
-    state = {k: v for k, v in st.items() if v >= cutoff} | {p["link"]: st.get(p["link"], today) for p in picks}
-    return picks, empty, state
 
 
 def news_html(picks, empty, heading="investor news / 投资人新闻"):
@@ -819,19 +789,19 @@ def main():
             path.write_text(json.dumps(state))
         print(f"wrote {CONGRESS_FEED}")
     try:
-        picks, empty, news_state = investor_news(now.strftime("%Y-%m-%d"))
+        picks, empty, news_state = gnews(NEWS_QUERIES, NEWS_STATE, now.strftime("%Y-%m-%d"))
         write_feed(NEWS_FEED, "investor news", news_html(picks, empty), now)
         NEWS_STATE.write_text(json.dumps(news_state))  # save only after the feed is written
         print(f"wrote {NEWS_FEED}: {len(picks)} investors")
     except Exception as e:
         print(f"FAIL: investor news: {e}", file=sys.stderr)
     try:
-        picks, empty, alerts_state = google_alerts(now.strftime("%Y-%m-%d"))
-        write_feed(ALERTS_FEED, "google alerts", news_html(picks, empty, "google alerts / 谷歌快讯"), now)
+        picks, empty, alerts_state = gnews(TOPIC_QUERIES, ALERTS_STATE, now.strftime("%Y-%m-%d"))
+        write_feed(ALERTS_FEED, "topic news", news_html(picks, empty, "topic news / 主题新闻"), now)
         ALERTS_STATE.write_text(json.dumps(alerts_state))  # save only after the feed is written
         print(f"wrote {ALERTS_FEED}: {len(picks)} items")
     except Exception as e:
-        print(f"FAIL: google alerts: {e}", file=sys.stderr)
+        print(f"FAIL: topic news: {e}", file=sys.stderr)
     sys.exit(0 if ok else 1)
 
 
