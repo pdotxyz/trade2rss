@@ -503,35 +503,61 @@ def to_zh(text):
     return "".join(seg[0] for seg in get_json(url)[0])
 
 
-def gnews(queries, state_path, today):
-    """One Google News headline per query from the last 7 days, never repeating one sent on an earlier day.
-    Headline must contain the query's word. Re-running the same day gives the same picks."""
-    st = json.loads(state_path.read_text()) if state_path.exists() else {}
-    picks, empty = [], []
-    for name, (q, word) in queries.items():
-        url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
-            {"q": q + " when:7d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
-        req = urllib.request.Request(url, headers={"User-Agent": "trade2rss/1.0"})
+def news_search(q):
+    """[{title, link, src, pub}] for the last 7 days: Google News, falling back to Bing News when Google fails."""
+    def get(url):
         time.sleep(1)  # Google News rate-limits bursts (HTTP 429)
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "trade2rss/1.0"}), timeout=20) as r:
+            return ET.fromstring(r.read()).findall("./channel/item")
+
+    def pub(i):
+        return datetime.strptime(i.findtext("pubDate"), "%a, %d %b %Y %H:%M:%S %Z").strftime("%Y-%m-%d")
+
+    try:
+        items = get("https://news.google.com/rss/search?" + urllib.parse.urlencode(
+            {"q": q + " when:7d", "hl": "en-US", "gl": "US", "ceid": "US:en"}))
+        out = []
+        for i in items:
+            src = i.findtext("source") or ""
+            out.append({"title": i.findtext("title").removesuffix(" - " + src), "link": i.findtext("link"),
+                        "src": src, "pub": pub(i)})
+        return out
+    except Exception as e:
+        print(f"Google News failed ({e}), using Bing: {q}", file=sys.stderr)
+    items = get("https://www.bing.com/news/search?" + urllib.parse.urlencode(
+        {"q": q, "format": "rss", "qft": 'interval="8"'}))  # interval 8 = past week
+    out = []
+    for i in items:
+        href = i.findtext("link")
+        link = urllib.parse.parse_qs(urllib.parse.urlparse(href).query).get("url", [href])[0]  # unwrap Bing click link
+        src = next((c.text for c in i if c.tag.endswith("Source")), "") or ""
+        out.append({"title": i.findtext("title"), "link": link, "src": src, "pub": pub(i)})
+    return out
+
+
+def gnews(queries, state_path, today):
+    """One news headline per query from the last 7 days, never repeating one sent on an earlier day.
+    Headline must contain the query's word. Re-running the same day gives the same picks.
+    A query that fails on both Google and Bing is listed as failed; all failing raises."""
+    st = json.loads(state_path.read_text()) if state_path.exists() else {}
+    picks, empty, failed = [], [], 0
+    for name, (q, word) in queries.items():
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
-                raw = r.read()
-        except Exception:  # one retry
-            time.sleep(10)
-            with urllib.request.urlopen(req, timeout=20) as r:
-                raw = r.read()
-        items = ET.fromstring(raw).findall("./channel/item")
-        items = [i for i in items if st.get(i.findtext("link"), today) == today
-                 and i.findtext("link") not in {p["link"] for p in picks}
-                 and word.lower() in i.findtext("title").lower()]
+            items = news_search(q)
+        except Exception as e:
+            print(f"FAIL: news search {name}: {e}", file=sys.stderr)
+            empty.append(f"{name} (fetch failed)")
+            failed += 1
+            continue
+        items = [i for i in items if st.get(i["link"], today) == today
+                 and i["link"] not in {p["link"] for p in picks}
+                 and word.lower() in i["title"].lower()]
         if not items:
             empty.append(name)
             continue
-        it = items[0]
-        src = it.findtext("source") or ""
-        title = it.findtext("title").removesuffix(" - " + src)
-        pub = datetime.strptime(it.findtext("pubDate"), "%a, %d %b %Y %H:%M:%S %Z").strftime("%Y-%m-%d")
-        picks.append({"name": name, "title": title, "zh": to_zh(title), "link": it.findtext("link"), "src": src, "pub": pub})
+        picks.append({"name": name, "zh": to_zh(items[0]["title"]), **items[0]})
+    if failed == len(queries):
+        raise RuntimeError("all news searches failed")
     cutoff = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
     state = {k: v for k, v in st.items() if v >= cutoff} | {p["link"]: st.get(p["link"], today) for p in picks}
     return picks, empty, state
