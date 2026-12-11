@@ -472,6 +472,133 @@ def f13_html(new):
     return "\n".join(out)
 
 
+# ---------- insider cluster buys (Form 4) + new 13D filings (SEC EDGAR daily index) ----------
+
+EDGAR_STATE = Path("docs/edgar_state.json")
+CLUSTER_MIN = 3  # distinct insiders with open-market buys in the same company ...
+CLUSTER_DAYS = 30  # ... filed within this many days
+
+
+def edgar_index(d):
+    """[(form, path)] of Form 4 and initial 13D filings in EDGAR's daily index for date d, one per accession.
+    None if the index isn't published (weekend, holiday, not yet)."""
+    url = f"https://www.sec.gov/Archives/edgar/daily-index/{d.year}/QTR{(d.month - 1) // 3 + 1}/form.{d:%Y%m%d}.idx"
+    try:
+        txt = sec_get(url).decode("latin-1")
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 404):  # missing file = 403 on SEC's S3
+            return None
+        raise
+    out = {}
+    for m in re.finditer(r"^(4|SC 13D|SCHEDULE 13D) {2,}.*?(edgar/data/\S+\.txt)", txt, re.M):
+        out.setdefault(m.group(2).rsplit("/", 1)[1], (m.group(1), m.group(2)))  # each filing is listed per party
+    return list(out.values())
+
+
+def form4_buy(path, filed):
+    """Open-market purchases (code P) in one Form 4, summed; None if there are none."""
+    t = sec_get("https://www.sec.gov/Archives/" + path).decode("utf-8", "replace")
+    m = re.search(r"<XML>\s*(.*?)\s*</XML>", t, re.S)
+    if not m:
+        return None
+    doc = ET.fromstring(m.group(1).encode())
+    val, days = 0.0, []
+    for tx in doc.iter("nonDerivativeTransaction"):
+        if tx.findtext("transactionCoding/transactionCode") != "P":
+            continue
+        n = float(tx.findtext("transactionAmounts/transactionShares/value") or 0)
+        val += n * float(tx.findtext("transactionAmounts/transactionPricePerShare/value") or 0)
+        days.append((tx.findtext("transactionDate/value") or "")[:10])
+    if not days:
+        return None
+    own = doc.find("reportingOwner")
+    rel = own.find("reportingOwnerRelationship")
+    yes = lambda tag: (rel.findtext(tag) or "").strip().lower() in ("1", "true")
+    role = (rel.findtext("officerTitle") or "").strip() or ("Director" if yes("isDirector") else
+                                                             "10% owner" if yes("isTenPercentOwner") else "")
+    return {"acc": path.rsplit("/", 1)[1][:-4], "filed": filed, "cik": doc.findtext("issuer/issuerCik").lstrip("0"),
+            "ticker": (doc.findtext("issuer/issuerTradingSymbol") or "").strip(),
+            "issuer": doc.findtext("issuer/issuerName"), "owner": own.findtext("reportingOwnerId/rptOwnerCik"),
+            "name": own.findtext("reportingOwnerId/rptOwnerName"), "role": role, "value": val, "date": max(days)}
+
+
+def sc13d(path, filed):
+    t = sec_get("https://www.sec.gov/Archives/" + path).decode("utf-8", "replace")
+    name = lambda part: re.search(part + r":.*?COMPANY CONFORMED NAME:\s*([^\n]+)", t, re.S).group(1).strip()
+    pct = re.search(r"<percentOfClass>\s*([\d.]+)", t)
+    return {"subject": name("SUBJECT COMPANY"), "by": name("FILED BY"), "filed": filed,
+            "cik": re.search(r"SUBJECT COMPANY:.*?CENTRAL INDEX KEY:\s*(\d+)", t, re.S).group(1).lstrip("0"),
+            "pct": pct.group(1) if pct else "", "path": path}
+
+
+def edgar_delta(today):
+    """Scans the daily indexes published since the previous run (first run: last 4 days, up to yesterday).
+    Returns (new clusters, new 13Ds, state). Re-running the same day gives the same list."""
+    st = json.loads(EDGAR_STATE.read_text()) if EDGAR_STATE.exists() else None
+    base = (st["base"] if st["day"] == today else st["cur"]) if st else None
+    d0 = date.fromisoformat(today)
+    last = date.fromisoformat(base["last"]) if base else d0 - timedelta(days=5)
+    new_buys, d13 = [], []
+    d = last + timedelta(days=1)
+    while d < d0:
+        idx = edgar_index(d)
+        if idx is not None:
+            for form, path in idx:
+                try:
+                    if form == "4":
+                        b = form4_buy(path, d.isoformat())
+                        if b:
+                            new_buys.append(b)
+                    else:
+                        d13.append(sc13d(path, d.isoformat()))
+                except Exception as e:
+                    print(f"FAIL: EDGAR {path}: {e}", file=sys.stderr)
+            last = d
+        d += timedelta(days=1)
+    cutoff = (d0 - timedelta(days=CLUSTER_DAYS)).isoformat()
+    buys = [b for b in (base["buys"] if base else []) + new_buys if b["filed"] >= cutoff]
+    fresh = {b["cik"] for b in new_buys}
+    groups = {}
+    for b in buys:
+        groups.setdefault(b["cik"], []).append(b)
+    clusters = [g for c, g in groups.items() if c in fresh and len({b["owner"] for b in g}) >= CLUSTER_MIN]
+    clusters.sort(key=lambda g: -sum(b["value"] for b in g))
+    if d13:
+        tk = {str(v["cik_str"]): v["ticker"] for v in json.loads(sec_get("https://www.sec.gov/files/company_tickers.json")).values()}
+        for r in d13:
+            r["ticker"] = tk.get(r["cik"], "")
+    return clusters, d13, {"day": today, "base": base, "cur": {"last": last.isoformat(), "buys": buys}}
+
+
+def edgar_html(clusters, d13):
+    td = "border:1px solid #ccc;padding:2px 5px;"
+    table = "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>"
+    head = lambda cols: "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"
+    out = [f"<h3 style='font-family:Arial,sans-serif'>insider cluster buys ({CLUSTER_MIN}+ insiders, "
+           f"{CLUSTER_DAYS}d; new: {len(clusters)})</h3>", table,
+           head(["Ticker", "Company", "Insiders", "Total", "Buyers", "Last filed", "Source"])]
+    for g in clusters:
+        g = sorted(g, key=lambda b: b["filed"], reverse=True)
+        buyers = "<br>".join(html.escape(f"{b['name']}" + (f" ({b['role']})" if b["role"] else "")) +
+                             f" {money(b['value']).lstrip('+')} {b['date']}" for b in g)
+        link = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={g[0]['cik']}&type=4"
+        cells = [html.escape(g[0]["ticker"] and f"${g[0]['ticker']}"), html.escape(g[0]["issuer"] or ""),
+                 str(len({b["owner"] for b in g})), money(sum(b["value"] for b in g)).lstrip("+"), buyers,
+                 g[0]["filed"], f"<a href='{html.escape(link)}'>Form 4</a>"]
+        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (1, 4) else 'white-space:nowrap;'}'>{c}</td>"
+                                    for i, c in enumerate(cells)) + "</tr>")
+    out += ["</table>", f"<h3 style='font-family:Arial,sans-serif'>new 13D filings (new: {len(d13)})</h3>", table,
+            head(["Company", "Ticker", "Filed by", "% class", "Filed", "Source"])]
+    for r in sorted(d13, key=lambda r: r["filed"], reverse=True):
+        acc = r["path"].rsplit("/", 1)[1][:-4]
+        link = f"https://www.sec.gov/Archives/edgar/data/{r['path'].split('/')[2]}/{acc.replace('-', '')}/"
+        cells = [html.escape(r["subject"]), html.escape(r["ticker"] and f"${r['ticker']}"), html.escape(r["by"]),
+                 f"{r['pct']}%" if r["pct"] else "", r["filed"], f"<a href='{link}'>filing</a>"]
+        out.append("<tr>" + "".join(f"<td style='{td}'>{c}</td>" for c in cells) + "</tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
 # ---------- investor news (Google News RSS, translated to Chinese) ----------
 
 NEWS_STATE = Path("docs/news_state.json")
@@ -809,8 +936,15 @@ def main():
         print(f"13F: {len(filings)} new filings")
     except Exception as e:
         print(f"FAIL: 13F filings: {e}", file=sys.stderr)
+    try:
+        clusters, d13, edgar_state = edgar_delta(now.strftime("%Y-%m-%d"))
+        parts.append(edgar_html(clusters, d13))
+        states.append((EDGAR_STATE, edgar_state))
+        print(f"EDGAR: {len(clusters)} insider clusters, {len(d13)} new 13D")
+    except Exception as e:
+        print(f"FAIL: insider buys / 13D: {e}", file=sys.stderr)
     if parts:
-        write_feed(CONGRESS_FEED, "congress trades & 13F", "\n".join(parts), now)
+        write_feed(CONGRESS_FEED, "congress trades, 13F, insider buys & 13D", "\n".join(parts), now)
         for path, state in states:  # save only after the feed is written
             path.write_text(json.dumps(state))
         print(f"wrote {CONGRESS_FEED}")
