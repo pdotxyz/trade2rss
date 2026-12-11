@@ -640,9 +640,10 @@ def news_search(q):
     def pub(i):
         return datetime.strptime(i.findtext("pubDate"), "%a, %d %b %Y %H:%M:%S %Z").strftime("%Y-%m-%d")
 
+    zh = re.search(r"[一-鿿]", q)  # Chinese query needs the Chinese edition
+    loc = {"hl": "zh-CN", "gl": "CN", "ceid": "CN:zh-Hans"} if zh else {"hl": "en-US", "gl": "US", "ceid": "US:en"}
     try:
-        items = get("https://news.google.com/rss/search?" + urllib.parse.urlencode(
-            {"q": q + " when:7d", "hl": "en-US", "gl": "US", "ceid": "US:en"}))
+        items = get("https://news.google.com/rss/search?" + urllib.parse.urlencode({"q": q + " when:7d", **loc}))
         out = []
         for i in items:
             src = i.findtext("source") or ""
@@ -682,7 +683,9 @@ def gnews(queries, state_path, today):
         if not items:
             empty.append(name)
             continue
-        picks.append({"name": name, "zh": to_zh(items[0]["title"]), **items[0]})
+        title = items[0]["title"]
+        zh = "" if re.search(r"[一-鿿]", title) else to_zh(title)  # already Chinese: no translation
+        picks.append({"name": name, "zh": zh, **items[0]})
     if failed == len(queries):
         raise RuntimeError("all news searches failed")
     cutoff = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
@@ -697,6 +700,8 @@ TOPIC_QUERIES = {  # topic -> (Google News query, word the headline must contain
     "Venice AI": ('"Venice AI" OR "Venice.ai"', "Venice"),
     "Kevin Durant": ('"Kevin Durant"', "Durant"),
     "Joel Embiid": ('"Joel Embiid"', "Embiid"),
+    "杜兰特 (虎扑)": ("杜兰特 site:hupu.com", "杜兰特"),
+    "恩比德 (虎扑)": ("恩比德 site:hupu.com", "恩比德"),
 }
 
 
