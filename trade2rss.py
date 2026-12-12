@@ -664,12 +664,12 @@ def news_search(q):
 
 
 def gnews(queries, state_path, today):
-    """One news headline per query from the last 7 days, never repeating one sent on an earlier day.
+    """One news headline per query (every one if the query's 3rd item is "all") from the last 7 days, never repeating one sent on an earlier day.
     Headline must contain the query's word. Re-running the same day gives the same picks.
     A query that fails on both Google and Bing is listed as failed; all failing raises."""
     st = json.loads(state_path.read_text()) if state_path.exists() else {}
     picks, empty, failed = [], [], 0
-    for name, (q, word) in queries.items():
+    for name, (q, word, *mode) in queries.items():
         try:
             items = news_search(q)
         except Exception as e:
@@ -683,9 +683,11 @@ def gnews(queries, state_path, today):
         if not items:
             empty.append(name)
             continue
-        title = items[0]["title"]
-        zh = "" if re.search(r"[一-鿿]", title) else to_zh(title)  # already Chinese: no translation
-        picks.append({"name": name, "zh": zh, **items[0]})
+        if mode == ["all"]:  # every unsent headline, newest first
+            items.sort(key=lambda i: i["pub"], reverse=True)
+        for it in items if mode == ["all"] else items[:1]:
+            zh = "" if re.search(r"[一-鿿]", it["title"]) else to_zh(it["title"])  # already Chinese: no translation
+            picks.append({"name": name, "zh": zh, **it})
     if failed == len(queries):
         raise RuntimeError("all news searches failed")
     cutoff = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
@@ -694,14 +696,14 @@ def gnews(queries, state_path, today):
 
 
 ALERTS_STATE = Path("docs/alerts_state.json")
-TOPIC_QUERIES = {  # topic -> (Google News query, word the headline must contain)
+TOPIC_QUERIES = {  # topic -> (Google News query, word the headline must contain[, "all" = every headline])
     "CMBS": ("CMBS", "CMBS"),
     "Twilio": ("Twilio", "Twilio"),
     "Venice AI": ('"Venice AI" OR "Venice.ai"', "Venice"),
     "Kevin Durant": ('"Kevin Durant"', "Durant"),
     "Joel Embiid": ('"Joel Embiid"', "Embiid"),
-    "杜兰特 (虎扑)": ("杜兰特 site:hupu.com", "杜兰特"),
-    "恩比德 (虎扑)": ("恩比德 site:hupu.com", "恩比德"),
+    "杜兰特 (虎扑)": ("杜兰特 site:hupu.com", "杜兰特", "all"),
+    "恩比德 (虎扑)": ("恩比德 site:hupu.com", "恩比德", "all"),
 }
 
 
