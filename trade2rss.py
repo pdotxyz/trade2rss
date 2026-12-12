@@ -621,6 +621,7 @@ NEWS_QUERIES = {  # investor -> (Google News query, word the headline must conta
     "Bruce Kovner": ('"Bruce Kovner"', "Kovner"),
     "Tweedy, Browne": ('"Tweedy, Browne" OR "Tweedy Browne"', "Tweedy"),
     "Lou Simpson": ('"Lou Simpson" (GEICO OR investor OR Buffett)', "Simpson"),
+    "Mark Minervini": ('"Mark Minervini" -"Trend Template" -ChartMill', "Minervini"),
 }
 
 
