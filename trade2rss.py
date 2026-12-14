@@ -316,13 +316,40 @@ def congress_delta(today):
         base, since = set(), (d - timedelta(days=d.weekday())).isoformat()
     new = [r for r in rows if r["id"] not in base and (r["filing_date"] or "") >= since]
     new.sort(key=lambda r: (r["filing_date"] or "", r["transaction_date"] or ""), reverse=True)
-    return new, {"day": today, "base": sorted(base), "base_since": since,
+    return new, congress_records(rows), {"day": today, "base": sorted(base), "base_since": since,
                  "ids": sorted(r["id"] for r in rows), "max_filed": max(r["filing_date"] or "" for r in rows)}
 
 
-def congress_html(trades):
+def congress_records(rows):
+    """{filer_id: closed-trade record}. A sale closes the filer's oldest open buy of the same ticker (FIFO);
+    return = buy-to-sale price change (from both trades' ret_since); PnL = return x the buy's amount range."""
+    by, closed = {}, {}
+    for r in sorted(rows, key=lambda r: r["transaction_date"] or ""):
+        if r["ticker"] and r["ret_since"] is not None and r["transaction_date"]:
+            by.setdefault((r["filer_id"], r["ticker"]), []).append(r)
+    for (f, _), rs in by.items():
+        buys = []
+        for r in rs:
+            side = r["transaction_type"] or ""
+            if side.startswith("Purchase"):
+                buys.append(r)
+            elif side.startswith("Sale") and buys:
+                b = buys.pop(0)
+                ret = (1 + b["ret_since"] / 100) / (1 + r["ret_since"] / 100) - 1
+                lo = b["amount_range_low"] or 0
+                closed.setdefault(f, []).append((ret, lo, b["amount_range_high"] or lo))
+    out = {}
+    for f, x in closed.items():
+        w = sum(c[0] > 0 for c in x)
+        pnl = sorted((sum(c[0] * c[1] for c in x), sum(c[0] * c[2] for c in x)))
+        out[f] = (f"{w}W {len(x) - w}L ({w / len(x) * 100:.0f}%), avg {sum(c[0] for c in x) / len(x) * 100:+.1f}%, "
+                  f"PnL {money(pnl[0])} ~ {money(pnl[1])}")
+    return out
+
+
+def congress_html(trades, records):
     td = "border:1px solid #ccc;padding:2px 5px;"
-    cols = ["Filer", "Ticker", "Asset", "Side", "Amount", "Traded", "Filed", "Lag", "vs SPY", "Source"]
+    cols = ["Filer", "Ticker", "Asset", "Side", "Amount", "Traded", "Filed", "Lag", "vs SPY", "Record (closed)", "Source"]
     out = [f"<h3 style='font-family:Arial,sans-serif'>congress trades (new: {len(trades)})</h3>",
            "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
            "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
@@ -342,8 +369,8 @@ def congress_html(trades):
                  html.escape((r["asset_name"] or "")[:60]), f"<span style='{color}'>{html.escape(side)}</span>",
                  html.escape(r["amount_range_label"] or ""), r["transaction_date"] or "", r["filing_date"] or "",
                  f"{r['days_to_file']}d" if r["days_to_file"] is not None else "",
-                 f"<span style='{vs_color}'>{vs}</span>", src]
-        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (0, 2) else 'white-space:nowrap;'}'>{c}</td>"
+                 f"<span style='{vs_color}'>{vs}</span>", records.get(r["filer_id"], "-"), src]
+        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (0, 2, 9) else 'white-space:nowrap;'}'>{c}</td>"
                                     for i, c in enumerate(cells)) + "</tr>")
     out.append("</table>")
     return "\n".join(out)
@@ -931,8 +958,8 @@ def main():
     print(f"wrote {FEED}: {ok} symbols ok")
     parts, states = [], []
     try:
-        trades, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
-        parts.append(congress_html(trades))
+        trades, records, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
+        parts.append(congress_html(trades, records))
         states.append((CONGRESS_STATE, congress_state))
         print(f"congress: {len(trades)} new trades")
     except Exception as e:
