@@ -666,7 +666,7 @@ def news_search(q):
 
 def gnews(queries, state_path, today):
     """One news headline per query (every one if the query's 3rd item is "all") from the last 7 days, never repeating one sent on an earlier day.
-    Headline must contain the query's word. Re-running the same day gives the same picks.
+    Headline must contain the query's word (every word, if a tuple). Re-running the same day gives the same picks.
     A query that fails on both Google and Bing is listed as failed; all failing raises."""
     st = json.loads(state_path.read_text()) if state_path.exists() else {}
     picks, empty, failed = [], [], 0
@@ -680,7 +680,7 @@ def gnews(queries, state_path, today):
             continue
         items = [i for i in items if st.get(i["link"], today) == today
                  and i["link"] not in {p["link"] for p in picks}
-                 and word.lower() in i["title"].lower()]
+                 and all(w.lower() in i["title"].lower() for w in ([word] if isinstance(word, str) else word))]
         if not items:
             empty.append(name)
             continue
@@ -703,8 +703,8 @@ TOPIC_QUERIES = {  # topic -> (Google News query, word the headline must contain
     "Venice AI": ('"Venice AI" OR "Venice.ai"', "Venice"),
     "Kevin Durant": ('"Kevin Durant"', "Durant"),
     "Joel Embiid": ('"Joel Embiid"', "Embiid"),
-    "杜兰特 (虎扑)": ("杜兰特 site:hupu.com", "杜兰特", "all"),
-    "恩比德 (虎扑)": ("恩比德 site:hupu.com", "恩比德", "all"),
+    "杜兰特 (虎扑)": ("杜兰特 流言板 site:hupu.com", ("杜兰特", "[流言板]"), "all"),  # 流言板 = Hupu news, not forum posts
+    "恩比德 (虎扑)": ("恩比德 流言板 site:hupu.com", ("恩比德", "[流言板]"), "all"),
 }
 
 
