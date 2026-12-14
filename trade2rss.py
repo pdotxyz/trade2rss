@@ -221,6 +221,18 @@ def pct(a, b):
     return (a - b) / abs(b) * 100 if b else None
 
 
+SPARK_POINTS = 12
+SPARK_DAYS = 26  # sparkline covers the same window as MA26
+
+
+def spark(xs):
+    """Unicode block sparkline: sample SPARK_POINTS evenly, scale to own min/max, map to 8 levels."""
+    n = len(xs)
+    pts = [xs[round(i * (n - 1) / (SPARK_POINTS - 1))] for i in range(SPARK_POINTS)]
+    lo, hi = min(pts), max(pts)
+    return "".join("▁▂▃▄▅▆▇█"[int((v - lo) / (hi - lo or 1) * 7)] for v in pts)
+
+
 def row(bars, typ):
     closes = [b[4] for b in bars]
     _, o, h, l, c = bars[-1][:5]
@@ -238,6 +250,7 @@ def row(bars, typ):
         "vs MA9 %": pct(c, ma9) if ma9 else None,
         "vs MA26 %": pct(c, ma26) if ma26 else None,
         "PCA-RI": pca,
+        "Trend": spark(closes[-SPARK_DAYS:]) if len(closes) > 1 else None,
     }
 
 
@@ -273,7 +286,7 @@ def load_symbols(path="symbols.txt"):
 
 
 def build_html(results):
-    all_cols = ["Close", "%Change", "Open", "High", "Low", "Volume(USD)", "vs MA9 %", "vs MA26 %", "PCA-RI"]
+    all_cols = ["Close", "%Change", "Open", "High", "Low", "Volume(USD)", "vs MA9 %", "vs MA26 %", "PCA-RI", "Trend"]
     td = "border:1px solid #ccc;padding:3px 6px;"
 
     def cell(c, x):
