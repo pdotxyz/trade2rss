@@ -221,18 +221,6 @@ def pct(a, b):
     return (a - b) / abs(b) * 100 if b else None
 
 
-SPARK_POINTS = 12
-SPARK_DAYS = 26  # sparkline covers the same window as MA26
-
-
-def spark(xs):
-    """Unicode block sparkline: sample SPARK_POINTS evenly, scale to own min/max, map to 8 levels."""
-    n = len(xs)
-    pts = [xs[round(i * (n - 1) / (SPARK_POINTS - 1))] for i in range(SPARK_POINTS)]
-    lo, hi = min(pts), max(pts)
-    return "".join("▁▂▃▄▅▆▇█"[int((v - lo) / (hi - lo or 1) * 7)] for v in pts)
-
-
 def row(bars, typ):
     closes = [b[4] for b in bars]
     _, o, h, l, c = bars[-1][:5]
@@ -250,7 +238,6 @@ def row(bars, typ):
         "vs MA9 %": pct(c, ma9) if ma9 else None,
         "vs MA26 %": pct(c, ma26) if ma26 else None,
         "PCA-RI": pca,
-        "Trend": spark(closes[-SPARK_DAYS:]) if len(closes) > 1 else None,
     }
 
 
@@ -286,7 +273,7 @@ def load_symbols(path="symbols.txt"):
 
 
 def build_html(results):
-    all_cols = ["Close", "%Change", "Open", "High", "Low", "Volume(USD)", "vs MA9 %", "vs MA26 %", "PCA-RI", "Trend"]
+    all_cols = ["Close", "%Change", "Open", "High", "Low", "Volume(USD)", "vs MA9 %", "vs MA26 %", "PCA-RI"]
     td = "border:1px solid #ccc;padding:3px 6px;"
 
     def cell(c, x):
@@ -329,40 +316,13 @@ def congress_delta(today):
         base, since = set(), (d - timedelta(days=d.weekday())).isoformat()
     new = [r for r in rows if r["id"] not in base and (r["filing_date"] or "") >= since]
     new.sort(key=lambda r: (r["filing_date"] or "", r["transaction_date"] or ""), reverse=True)
-    return new, congress_records(rows), {"day": today, "base": sorted(base), "base_since": since,
+    return new, {"day": today, "base": sorted(base), "base_since": since,
                  "ids": sorted(r["id"] for r in rows), "max_filed": max(r["filing_date"] or "" for r in rows)}
 
 
-def congress_records(rows):
-    """{filer_id: closed-trade record}. A sale closes the filer's oldest open buy of the same ticker (FIFO);
-    return = buy-to-sale price change (from both trades' ret_since); PnL = return x the buy's amount range."""
-    by, closed = {}, {}
-    for r in sorted(rows, key=lambda r: r["transaction_date"] or ""):
-        if r["ticker"] and r["ret_since"] is not None and r["transaction_date"]:
-            by.setdefault((r["filer_id"], r["ticker"]), []).append(r)
-    for (f, _), rs in by.items():
-        buys = []
-        for r in rs:
-            side = r["transaction_type"] or ""
-            if side.startswith("Purchase"):
-                buys.append(r)
-            elif side.startswith("Sale") and buys:
-                b = buys.pop(0)
-                ret = (1 + b["ret_since"] / 100) / (1 + r["ret_since"] / 100) - 1
-                lo = b["amount_range_low"] or 0
-                closed.setdefault(f, []).append((ret, lo, b["amount_range_high"] or lo))
-    out = {}
-    for f, x in closed.items():
-        w = sum(c[0] > 0 for c in x)
-        pnl = sorted((sum(c[0] * c[1] for c in x), sum(c[0] * c[2] for c in x)))
-        out[f] = (f"{w}W {len(x) - w}L ({w / len(x) * 100:.0f}%), avg {sum(c[0] for c in x) / len(x) * 100:+.1f}%, "
-                  f"PnL {money(pnl[0])} ~ {money(pnl[1])}")
-    return out
-
-
-def congress_html(trades, records):
+def congress_html(trades):
     td = "border:1px solid #ccc;padding:2px 5px;"
-    cols = ["Filer", "Ticker", "Asset", "Side", "Amount", "Traded", "Filed", "Lag", "vs SPY", "Record (closed)", "Source"]
+    cols = ["Filer", "Ticker", "Asset", "Side", "Amount", "Traded", "Filed", "Lag", "vs SPY", "Source"]
     out = [f"<h3 style='font-family:Arial,sans-serif'>congress trades (new: {len(trades)})</h3>",
            "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
            "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
@@ -382,8 +342,8 @@ def congress_html(trades, records):
                  html.escape((r["asset_name"] or "")[:60]), f"<span style='{color}'>{html.escape(side)}</span>",
                  html.escape(r["amount_range_label"] or ""), r["transaction_date"] or "", r["filing_date"] or "",
                  f"{r['days_to_file']}d" if r["days_to_file"] is not None else "",
-                 f"<span style='{vs_color}'>{vs}</span>", records.get(r["filer_id"], "-"), src]
-        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (0, 2, 9) else 'white-space:nowrap;'}'>{c}</td>"
+                 f"<span style='{vs_color}'>{vs}</span>", src]
+        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (0, 2) else 'white-space:nowrap;'}'>{c}</td>"
                                     for i, c in enumerate(cells)) + "</tr>")
     out.append("</table>")
     return "\n".join(out)
@@ -706,7 +666,7 @@ def news_search(q):
 
 def gnews(queries, state_path, today):
     """One news headline per query (every one if the query's 3rd item is "all") from the last 7 days, never repeating one sent on an earlier day.
-    Headline must contain the query's word (every word, if a tuple). Re-running the same day gives the same picks.
+    Headline must contain the query's word. Re-running the same day gives the same picks.
     A query that fails on both Google and Bing is listed as failed; all failing raises."""
     st = json.loads(state_path.read_text()) if state_path.exists() else {}
     picks, empty, failed = [], [], 0
@@ -720,7 +680,7 @@ def gnews(queries, state_path, today):
             continue
         items = [i for i in items if st.get(i["link"], today) == today
                  and i["link"] not in {p["link"] for p in picks}
-                 and all(w.lower() in i["title"].lower() for w in ([word] if isinstance(word, str) else word))]
+                 and word.lower() in i["title"].lower()]
         if not items:
             empty.append(name)
             continue
@@ -743,8 +703,8 @@ TOPIC_QUERIES = {  # topic -> (Google News query, word the headline must contain
     "Venice AI": ('"Venice AI" OR "Venice.ai"', "Venice"),
     "Kevin Durant": ('"Kevin Durant"', "Durant"),
     "Joel Embiid": ('"Joel Embiid"', "Embiid"),
-    "杜兰特 (虎扑)": ("杜兰特 流言板 site:hupu.com", ("杜兰特", "[流言板]"), "all"),  # 流言板 = Hupu news, not forum posts
-    "恩比德 (虎扑)": ("恩比德 流言板 site:hupu.com", ("恩比德", "[流言板]"), "all"),
+    "杜兰特 (虎扑)": ("杜兰特 site:hupu.com", "杜兰特", "all"),
+    "恩比德 (虎扑)": ("恩比德 site:hupu.com", "恩比德", "all"),
 }
 
 
@@ -971,8 +931,8 @@ def main():
     print(f"wrote {FEED}: {ok} symbols ok")
     parts, states = [], []
     try:
-        trades, records, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
-        parts.append(congress_html(trades, records))
+        trades, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
+        parts.append(congress_html(trades))
         states.append((CONGRESS_STATE, congress_state))
         print(f"congress: {len(trades)} new trades")
     except Exception as e:
