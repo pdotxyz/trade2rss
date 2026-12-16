@@ -899,6 +899,7 @@ def etf_flows(today):
         return "\n".join(out)
 
     ratio = lambda x: None if x is None else (f"{x:+.1f}x", x)
+    trend = lambda vals: (lambda v: spark(v[-SPARK_DAYS:]) if len(v) > 1 else None)([x for x in vals if x is not None])
     pct_aum = lambda f, a: None if f is None or not a else (f"{f / a * 100:+.2f}%", f)
 
     crow = []
@@ -907,12 +908,12 @@ def etf_flows(today):
         coin = [b[4] for b in tv_bars(f"GLASSNODE:{asset}_TOTAL_USSPOTETFFLOWS", n=60)[0] if b[4]]
         last, prev, s5, a20, rt, stk = flow_stats(coin, 5, 20)  # comparisons in coin units
         c = lambda x: None if x is None else (f"{x:+,.0f} {asset}", x)
-        crow.append([f"{asset} spot ETFs (Glassnode)", usd[-1], c(last), c(prev), c(s5), c(a20), ratio(rt), stk])
+        crow.append([f"{asset} spot ETFs (Glassnode)", usd[-1], c(last), trend(coin), c(prev), c(s5), c(a20), ratio(rt), stk])
     for key, label in (("HYPE", "HYPE ETFs (HYPG+BHYP+THYP)"), ("Total", f"Total all US crypto ETFs ({len(crypto)})")):
         last, prev, s5, a20, rt, stk = flow_stats([e[key] for e in daily], 5, 20)
-        crow.append([label, last, None, prev, s5, a20, ratio(rt), stk])
+        crow.append([label, last, None, trend([e[key] for e in daily]), prev, s5, a20, ratio(rt), stk])
     out = [table("etf-flows crypto (daily, previous US trading day; HYPE / Total comparisons in USD)",
-                 ["Name", "Net Flow (USD)", "Net Flow (coin)", "Prev Day (coin)", "5D Sum (coin)", "20D Avg (coin)", "vs 20D Avg", "Streak (days)"],
+                 ["Name", "Net Flow (USD)", "Net Flow (coin)", "Trend", "Prev Day (coin)", "5D Sum (coin)", "20D Avg (coin)", "vs 20D Avg", "Streak (days)"],
                  crow)]
 
     wk = weekly[-1] if weekly else None
@@ -923,15 +924,15 @@ def etf_flows(today):
             last = None
         a = sum(aum[s] or 0 for s in etfs) if label.startswith("Total all") else \
             sum(aum[s] or 0 for s in equity) if label.startswith("Total") else aum.get(big.get(label))
-        erow.append([label, last, prev, s4, a13, ratio(rt), stk, a and (money(a).lstrip("+"), 0), pct_aum(last, a)])
+        erow.append([label, last, trend([w["rows"].get(label) for w in weekly]), prev, s4, a13, ratio(rt), stk, a and (money(a).lstrip("+"), 0), pct_aum(last, a)])
     if wf:
         top = sorted(wf, key=wf.get)
-        mover = lambda s: [name[s], wf[s], wf_prev.get(s), None, None, None, None,
+        mover = lambda s: [name[s], wf[s], None, wf_prev.get(s), None, None, None, None,
                            aum[s] and (money(aum[s]).lstrip("+"), 0), pct_aum(wf[s], aum[s])]
         erow += ["Top 5 inflows", *[mover(s) for s in reversed(top[-5:])],
                  "Top 5 outflows", *[mover(s) for s in top[:5]]]
     period = f"{wk['from']} -> {wk['day']} runs" if wk else "builds after the first full week"
-    cols = ["Name", "Week Flow", "Prev Week", "4W Sum", "13W Avg", "vs 13W Avg", "Streak (wks)", "AUM", "Flow % AUM"]
+    cols = ["Name", "Week Flow", "Trend", "Prev Week", "4W Sum", "13W Avg", "vs 13W Avg", "Streak (wks)", "AUM", "Flow % AUM"]
     out.append(table(f"etf-flows US (weekly, {period})", cols, erow))
 
     new_state = {"day": today, "crypto_base": cb, "crypto_now": crypto_now, "daily": daily[-60:],
