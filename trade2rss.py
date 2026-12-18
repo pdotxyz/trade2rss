@@ -286,7 +286,7 @@ def load_symbols(path="symbols.txt"):
 
 
 def build_html(results):
-    all_cols = ["Close", "%Change", "Trend", "Open", "High", "Low", "Volume(USD)", "vs MA9 %", "vs MA26 %", "PCA-RI"]
+    all_cols = ["Close", "%Change", "Trend", "PCA-RI", "Open", "High", "Low", "Volume(USD)", "vs MA9 %", "vs MA26 %"]
     td = "border:1px solid #ccc;padding:3px 6px;"
 
     def cell(c, x):
@@ -705,11 +705,12 @@ def news_search(q):
 
 
 def gnews(queries, state_path, today):
-    """One news headline per query (every one if the query's 3rd item is "all") from the last 7 days, never repeating one sent on an earlier day.
+    """One news headline per query (every one if the query's 3rd item is "all") from the last 7 days, never repeating one (same link or title) sent on an earlier day; "all" takes only today's and yesterday's.
     Headline must contain the query's word (every word, if a tuple). Re-running the same day gives the same picks.
     A query that fails on both Google and Bing is listed as failed; all failing raises."""
     st = json.loads(state_path.read_text()) if state_path.exists() else {}
     picks, empty, failed = [], [], 0
+    yesterday = (date.fromisoformat(today) - timedelta(days=1)).isoformat()
     for name, (q, word, *mode) in queries.items():
         try:
             items = news_search(q)
@@ -718,8 +719,8 @@ def gnews(queries, state_path, today):
             empty.append(f"{name} (fetch failed)")
             failed += 1
             continue
-        items = [i for i in items if st.get(i["link"], today) == today
-                 and i["link"] not in {p["link"] for p in picks}
+        items = [i for i in items if st.get(i["link"], today) == today and st.get(i["title"], today) == today
+                 and (mode != ["all"] or i["pub"] >= yesterday)  # "all": only new news, not older items Google surfaces late
                  and all(w.lower() in i["title"].lower() for w in ([word] if isinstance(word, str) else word))]
         if not items:
             empty.append(name)
@@ -727,12 +728,14 @@ def gnews(queries, state_path, today):
         if mode == ["all"]:  # every unsent headline, newest first
             items.sort(key=lambda i: i["pub"], reverse=True)
         for it in items if mode == ["all"] else items[:1]:
+            if {it["link"], it["title"]} & {x for p in picks for x in (p["link"], p["title"])}:
+                continue  # Google lists one article under several links
             zh = "" if re.search(r"[一-鿿]", it["title"]) else to_zh(it["title"])  # already Chinese: no translation
             picks.append({"name": name, "zh": zh, **it})
     if failed == len(queries):
         raise RuntimeError("all news searches failed")
     cutoff = (date.fromisoformat(today) - timedelta(days=30)).isoformat()
-    state = {k: v for k, v in st.items() if v >= cutoff} | {p["link"]: st.get(p["link"], today) for p in picks}
+    state = {k: v for k, v in st.items() if v >= cutoff} | {k: st.get(k, today) for p in picks for k in (p["link"], p["title"])}
     return picks, empty, state
 
 
