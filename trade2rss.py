@@ -944,6 +944,200 @@ def etf_flows(today):
     return "\n".join(out), new_state
 
 
+# ---------- Hyperliquid whales ----------
+
+WHALE_STATE = Path("docs/whale_state.json")
+HL_API = "https://api.hyperliquid.xyz/info"
+HL_LEADERBOARD = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"  # unofficial, ~40MB
+WHALE_TOP_N, WHALE_MIN_EQUITY = 20, 1_000_000  # top N by 30D PnL with equity >= this
+WHALE_PINNED = {"0x7fdafde5cfb5465924316eced2d3715494c517d1": "BobbyBigSize"}  # always tracked
+WHALE_DEXES = ["", "xyz"]  # main perps + xyz (stocks / commodities)
+WHALE_CHANGE_PCT = 0.05  # position change shown if >= 5% of the whale's gross exposure
+
+
+def hl_post(body):
+    for i in range(4):
+        try:
+            req = urllib.request.Request(HL_API, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except Exception:
+            if i == 3:
+                raise
+            time.sleep(3 * (i + 1))
+
+
+def hl_whale(addr, since_ms):
+    eq, pos = 0.0, {}
+    for dex in WHALE_DEXES:
+        s = hl_post({"type": "clearinghouseState", "user": addr, "dex": dex})
+        eq += float(s["marginSummary"]["accountValue"])
+        for p in s["assetPositions"]:
+            p = p["position"]
+            pos[p["coin"]] = {"szi": float(p["szi"]), "val": float(p["positionValue"]),
+                              "upnl": float(p["unrealizedPnl"]), "lev": p["leverage"]["value"]}
+    fills = hl_post({"type": "userFillsByTime", "user": addr, "startTime": since_ms, "aggregateByTime": True})
+    return eq, pos, fills
+
+
+def win_days(hist):
+    """(winning days, days with PnL) over 30D, from the cumulative PnL curve bucketed by US-Eastern day."""
+    last = {}
+    for t, v in hist:
+        last[datetime.fromtimestamp(t / 1000, EASTERN).date()] = float(v)
+    vals = [last[d] for d in sorted(last)]
+    d = [b - a for a, b in zip(vals, vals[1:]) if b != a]
+    return sum(x > 0 for x in d), len(d)
+
+
+def whale_style(fills, holding):
+    """Trading style from the last 24h of fills (one page, max 2000; same-time fills merged).
+    MM = many coins, mostly maker, buys ~= sells; HFT = many coins otherwise; Algo = many fills, few coins."""
+    if not fills:
+        return "Holding" if holding else "Flat"
+    v = lambda x: float(x["px"]) * float(x["sz"])
+    tot = sum(v(x) for x in fills) or 1
+    maker = sum(v(x) for x in fills if not x["crossed"]) / tot
+    buy = sum(v(x) for x in fills if x["side"] == "B")
+    if len(fills) >= 300 and len({x["coin"] for x in fills}) >= 30:
+        style = "MM" if maker >= 0.6 and abs(2 * buy - tot) / tot < 0.15 else "HFT"
+    else:
+        style = "Algo" if len(fills) >= 300 else "Low-freq"
+    return f"{style} (maker {maker:.0%})"
+
+
+def hl_whales(today):
+    """Returns (html, new_state). Diffs positions against the previous run's snapshot."""
+    st = json.loads(WHALE_STATE.read_text()) if WHALE_STATE.exists() else {}
+    base = st.get("base") if st.get("day") == today else st.get("now")  # rerun: diff vs the same base
+    for i in range(3):  # ~40MB download, retry on dropped connections
+        try:
+            with urllib.request.urlopen(HL_LEADERBOARD, timeout=120) as r:
+                rows = json.load(r)["leaderboardRows"]
+            break
+        except Exception:
+            if i == 2:
+                raise
+            time.sleep(5)
+    perf = lambda r, k: float(dict(r["windowPerformances"])[k]["pnl"])
+    board = {r["ethAddress"].lower(): r for r in rows}
+    ranked = sorted((r for r in rows if float(r["accountValue"]) >= WHALE_MIN_EQUITY), key=lambda r: -perf(r, "month"))
+    # The leaderboard's 30D PnL counts free spot tokens (e.g. MAX airdrops) as profit, so re-rank the top
+    # candidates by the official portfolio 30D PnL (what app.hyperliquid.xyz shows).
+    cands = list(dict.fromkeys([r["ethAddress"].lower() for r in ranked[:WHALE_TOP_N * 3]] + list(WHALE_PINNED)))
+    port = {}
+    for a in cands:
+        try:
+            pf = dict(hl_post({"type": "portfolio", "user": a}))
+            m = pf["month"]
+            port[a] = (float(m["pnlHistory"][-1][1]), float(m["accountValueHistory"][-1][1]), win_days(m["pnlHistory"]),
+                       float(pf["day"]["pnlHistory"][-1][1]))
+        except Exception as e:
+            print(f"FAIL: whale portfolio {a}: {e}")
+    order = sorted((a for a in port if port[a][1] >= WHALE_MIN_EQUITY), key=lambda a: -port[a][0])
+    rank = {a: i + 1 for i, a in enumerate(order)}
+    addrs = list(dict.fromkeys(list(WHALE_PINNED) + order[:WHALE_TOP_N]))
+    since = int(time.time() * 1000) - 86400000
+    snap, rows_out, changes, agg = {}, [], [], {}
+    for a in addrs:
+        try:
+            eq, pos, fills = hl_whale(a, since)
+        except Exception as e:
+            print(f"FAIL: whale {a}: {e}")
+            continue
+        b = board.get(a)
+        name = WHALE_PINNED.get(a) or (b and b.get("displayName")) or a[:6] + ".." + a[-4:]
+        snap[a] = {coin: [p["szi"], p["val"]] for coin, p in pos.items()}
+        long_ = sum(p["val"] for p in pos.values() if p["szi"] > 0)
+        short = sum(p["val"] for p in pos.values() if p["szi"] < 0)
+        gross = long_ + short
+        top = sorted(pos.items(), key=lambda kv: -kv[1]["val"])[:3]
+        top_txt = ", ".join(f"{c} {'L' if p['szi'] > 0 else 'S'} {money(p['val']).lstrip('+')} ({money(p['upnl'])})" for c, p in top)
+        prev = (base or {}).get("pos", {}).get(a)
+        m30, eq, wd, d1 = port.get(a, (None, eq, (0, 0), None))  # portfolio equity = perps + spot, as on the app
+        info = {"rank": rank.get(a), "m30": m30, "wd": wd, "lev": gross / eq if eq else None, "style": whale_style(fills, bool(pos))}
+        rows_out.append({**info, "name": name, "addr": a, "eq": eq, "d1": d1, "net": long_ - short, "gross": gross,
+                         "upnl": sum(p["upnl"] for p in pos.values()),
+                         "dnet": None if prev is None else 0.0, "top": top_txt})
+        for coin, p in pos.items():
+            g = agg.setdefault(coin, [0.0, 0.0, 0, 0])
+            if p["szi"] > 0:
+                g[0] += p["val"]; g[2] += 1
+            else:
+                g[1] += p["val"]; g[3] += 1
+        if prev is not None:  # position changes since the previous run
+            pg = sum(v for _, v in prev.values()) or gross
+            for coin in set(prev) | set(pos):
+                s0, v0 = prev.get(coin, [0.0, 0.0])
+                s1, v1 = (pos[coin]["szi"], pos[coin]["val"]) if coin in pos else (0.0, 0.0)
+                side = lambda s: "long" if s > 0 else "short"
+                if s0 == 0 and s1 != 0:
+                    act, amt = f"Open {side(s1)}", v1
+                elif s0 != 0 and s1 == 0:
+                    act, amt = f"Close {side(s0)}", -v0
+                elif (s0 > 0) != (s1 > 0):
+                    act, amt = f"Flip {side(s0)} -> {side(s1)}", v1
+                else:
+                    px = v1 / abs(s1)  # value change at today's price, so price moves don't count as trades
+                    amt = (abs(s1) - abs(s0)) * px
+                    g = (abs(s1) / abs(s0) - 1) * 100
+                    act = f"{'Add' if amt > 0 else 'Reduce'} {side(s1)} " + (f"{g:+.0f}%" if g < 1000 else f"(from {money(v0).lstrip('+')})")
+                rows_out[-1]["dnet"] += (s1 - s0) * (v1 / abs(s1) if s1 else v0 / abs(s0) if s0 else 0)  # size change x price: trades only
+                if abs(amt) >= WHALE_CHANGE_PCT * max(pg, gross, 1):
+                    changes.append([name, coin, act, amt, v1, pos[coin]["lev"] if coin in pos else None, info])
+        time.sleep(0.5)
+
+    td = "border:1px solid #ccc;padding:3px 6px;"
+    f = "font-family:Arial,sans-serif;"
+    color = lambda x: "" if not isinstance(x, (int, float)) else "color:#0a7d32;" if x > 0 else "color:#c62828;" if x < 0 else ""
+
+    def table(title, cols, rows):
+        out = [f"<h3 style='{f}'>{html.escape(title)}</h3>",
+               f"<table style='border-collapse:collapse;{f}font-size:12px'>",
+               "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
+        for r in rows:
+            cells = []
+            for i, x in enumerate(r):
+                if isinstance(x, tuple):  # (html, number for color)
+                    txt, c = x
+                else:
+                    txt, c = ("-" if x is None else html.escape(str(x))), None
+                al = "" if i == 0 or isinstance(x, str) else "text-align:right;"
+                cells.append(f"<td style='{td}{al}{color(c)}'>{txt}</td>")
+            out.append("<tr>" + "".join(cells) + "</tr>")
+        out.append("</table>")
+        return "\n".join(out)
+
+    m = lambda x: None if x is None else (money(x), x)
+    u = lambda x: None if x is None else (money(x).lstrip("+"), None)
+    link = lambda r: (f"<a href='https://www.coinglass.com/hyperliquid/{r['addr']}'>{html.escape(r['name'])}</a>", None)
+    rows_out.sort(key=lambda r: -(r["m30"] or 0))
+    rk = lambda r: f"#{r['rank']}" if r["rank"] else None
+    wdt = lambda r: f"{r['wd'][0]}/{r['wd'][1]} ({r['wd'][0] / r['wd'][1]:.0%})" if r["wd"][1] else None
+    out = [table(f"hyperliquid whales (top {WHALE_TOP_N} by 30D PnL, equity >= {money(WHALE_MIN_EQUITY).lstrip('+')}, + pinned)",
+                 ["Trader", "Rank", "Style (24h fills)", "Equity", "24h PnL", "30D PnL", "Win Days 30D", "Net Exposure", "Net Traded vs Prev",
+                  "Gross", "Account Lev (actual)", "Unrealized PnL", "Top Positions (size, uPnL)"],
+                 [[link(r), rk(r), r["style"], u(r["eq"]), m(r["d1"]), m(r["m30"]), wdt(r), m(r["net"]), m(r["dnet"]),
+                   u(r["gross"]), None if r["lev"] is None else f"{r['lev']:.1f}x", m(r["upnl"]), r["top"]] for r in rows_out])]
+    if base is None:
+        out.append(f"<p style='{f}font-size:12px;color:#888'>position changes: first run, baseline saved</p>")
+    else:
+        changes.sort(key=lambda c: -abs(c[3]))
+        out.append(table(f"hyperliquid whale position changes (since {base['day']} run, >= {WHALE_CHANGE_PCT:.0%} of gross)",
+                         ["Trader", "Style (24h fills)", "Rank", "30D PnL", "Win Days 30D", "Coin", "Action", "Change (USD)", "Position Now",
+                          "Coin Lev (setting)", "Account Lev (actual)"],
+                         [[c[0], c[6]["style"], rk(c[6]), m(c[6]["m30"]), wdt(c[6]), c[1], c[2], m(c[3]), u(c[4]) if c[4] else None,
+                           f"{c[5]}x" if c[5] else None, f"{c[6]['lev']:.1f}x" if c[6]["lev"] else None] for c in changes]
+                         or [["no material changes"] + [None] * 10]))
+    top_coins = sorted(agg.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:10]
+    out.append(table("hyperliquid whales by coin (top 10 by gross)",
+                     ["Coin", "Long", "Short", "Net", "Whales L / S"],
+                     [[c, u(g[0]), u(g[1]), m(g[0] - g[1]), f"{g[2]} / {g[3]}"] for c, g in top_coins]))
+    new_state = {"day": today, "base": base, "now": {"day": today, "pos": snap}}
+    return "\n".join(out), new_state
+
+
 def main():
     results, ok = {}, 0
     for section, items in load_symbols().items():
@@ -969,9 +1163,17 @@ def main():
         body += "\n" + flows_html
     except Exception as e:
         print(f"FAIL: etf flows: {e}", file=sys.stderr)
+    whale_state = None
+    try:
+        whales_html, whale_state = hl_whales(now.strftime("%Y-%m-%d"))
+        body += "\n" + whales_html
+    except Exception as e:
+        print(f"FAIL: hyperliquid whales: {e}", file=sys.stderr)
     write_feed(FEED, "trade report", body, now)
     if etf_state:
         ETF_STATE.write_text(json.dumps(etf_state))  # save only after the feed is written
+    if whale_state:
+        WHALE_STATE.write_text(json.dumps(whale_state))
     print(f"wrote {FEED}: {ok} symbols ok")
     parts, states = [], []
     try:
