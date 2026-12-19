@@ -1130,11 +1130,27 @@ def hl_whales(today):
                          [[c[0], c[6]["style"], rk(c[6]), m(c[6]["m30"]), wdt(c[6]), c[1], c[2], m(c[3]), u(c[4]) if c[4] else None,
                            f"{c[5]}x" if c[5] else None, f"{c[6]['lev']:.1f}x" if c[6]["lev"] else None] for c in changes]
                          or [["no material changes"] + [None] * 10]))
+    lst = {a: [rank.get(a), r["name"]] for r in rows_out for a in [r["addr"]]}  # watchlist: addr -> [rank, name]
+    if base is not None and "list" in base:
+        lk = lambda a, nm: (f"<a href='https://www.coinglass.com/hyperliquid/{a}'>{html.escape(nm)}</a>", None)
+        rows = [[lk(a, lst[a][1]), "New", f"#{lst[a][0]}" if lst[a][0] else None, None,
+                 m(port[a][0]) if a in port else None, f"entered top {WHALE_TOP_N}"]
+                for a in lst if a not in base["list"]]
+        for a, (r0, nm) in base["list"].items():
+            if a in lst:
+                continue
+            why = ("equity < " + money(WHALE_MIN_EQUITY).lstrip("+") if a in port and port[a][1] < WHALE_MIN_EQUITY
+                   else f"rank fell to #{rank[a]}" if a in rank else f"out of leaderboard top {WHALE_TOP_N * 3}")
+            rows.append([lk(a, nm), "Dropped", f"#{rank[a]}" if a in rank else None, f"#{r0}" if r0 else None,
+                         m(port[a][0]) if a in port else None, why])
+        out.append(table(f"hyperliquid whale list changes (since {base['day']} run)",
+                         ["Trader", "Status", "Rank Now", "Rank Prev", "30D PnL", "Reason"],
+                         rows or [["no list changes"] + [None] * 5]))
     top_coins = sorted(agg.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:10]
     out.append(table("hyperliquid whales by coin (top 10 by gross)",
                      ["Coin", "Long", "Short", "Net", "Whales L / S"],
                      [[c, u(g[0]), u(g[1]), m(g[0] - g[1]), f"{g[2]} / {g[3]}"] for c, g in top_coins]))
-    new_state = {"day": today, "base": base, "now": {"day": today, "pos": snap}}
+    new_state = {"day": today, "base": base, "now": {"day": today, "pos": snap, "list": lst}}
     return "\n".join(out), new_state
 
 
