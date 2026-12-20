@@ -3,7 +3,9 @@
 # dependencies = ["websocket-client", "numpy"]
 # ///
 """Fetch daily trade data for symbols.txt and write an RSS feed to docs/trade.xml."""
+import csv
 import html
+import io
 import json
 import random
 import re
@@ -13,6 +15,9 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
@@ -521,6 +526,147 @@ def f13_html(new):
             out.append("<tr>" + "".join(f"<td style='{td}white-space:nowrap;'>{c}</td>" for c in cells) + "</tr>")
         out.append("</table>")
     return "\n".join(out)
+
+
+# ---------- 13F 红黑榜: breadth red/black list (SEC Form 13F Data Sets) ----------
+
+BREADTH_FEED = Path("docs/13f.xml")
+BREADTH_STATE = Path("docs/13f_rank_state.json")
+F13_SETS_PAGE = "https://www.sec.gov/data-research/sec-markets-data/form-13f-data-sets"
+BREADTH_TOP = 0.01  # red list = top 1% by net change in holders, black list = bottom 1%
+BREADTH_HISTORY = 8  # past quarters shown per name
+BREADTH_KEEP = 0.8  # history stores percentiles only in the top/bottom 20%
+csv.field_size_limit(10**7)
+
+
+def f13_datasets():
+    """Data set zip URLs, oldest first (names like 01sep2026-30nov2026_form13f.zip; older naming ignored)."""
+    page = sec_get(F13_SETS_PAGE).decode("utf-8", "replace")
+    pat = r'href="(/files/[^"]*-(\d{2}[a-z]{3}\d{4})_form13f\.zip)"'
+    urls = {"https://www.sec.gov" + u: datetime.strptime(end, "%d%b%Y") for u, end in re.findall(pat, page)}
+    return sorted(urls, key=urls.get)
+
+
+def tsv_rows(zf, name):
+    with zf.open(name) as f:
+        yield from csv.DictReader(io.TextIOWrapper(f, "utf-8", errors="replace"), delimiter="\t", quoting=csv.QUOTE_NONE)
+
+
+def f13_dataset_holders(url):
+    """(quarter, {cusip: set of filer CIKs}, {cusip: issuer}) for the quarter most 13F-HRs in the data set report on.
+    Per filer: latest original/restatement + later NEW HOLDINGS amendments. Options, bonds (PRN), bad CUSIPs skipped."""
+    zf = zipfile.ZipFile(io.BytesIO(sec_get(url)))
+    subs = {r["ACCESSION_NUMBER"]: r for r in tsv_rows(zf, "SUBMISSION.tsv") if r["SUBMISSIONTYPE"] in ("13F-HR", "13F-HR/A")}
+    period = Counter(r["PERIODOFREPORT"] for r in subs.values() if r["SUBMISSIONTYPE"] == "13F-HR").most_common(1)[0][0]
+    amend = {r["ACCESSION_NUMBER"]: r["AMENDMENTTYPE"] for r in tsv_rows(zf, "COVERPAGE.tsv") if r["REPORTTYPE"] != "13F NOTICE"}
+    groups = defaultdict(list)
+    for acc, r in subs.items():
+        if r["PERIODOFREPORT"] == period and acc in amend:
+            groups[r["CIK"]].append((datetime.strptime(r["FILING_DATE"], "%d-%b-%Y"), acc, amend[acc] == "NEW HOLDINGS"))
+    use = {}
+    for cik, fs in groups.items():
+        fs.sort()
+        base = max((i for i, f in enumerate(fs) if not f[2]), default=0)  # last full report
+        use |= {acc: int(cik) for _, acc, _ in fs[base:]}
+    holders, names = defaultdict(set), {}
+    for r in tsv_rows(zf, "INFOTABLE.tsv"):
+        cik, c = use.get(r["ACCESSION_NUMBER"]), r["CUSIP"].strip().upper()
+        if cik is None or r["PUTCALL"].strip() or r["SSHPRNAMTTYPE"] != "SH" or len(c) != 9:
+            continue
+        holders[c].add(cik)
+        names.setdefault(c, r["NAMEOFISSUER"].strip())
+    d = datetime.strptime(period, "%d-%b-%Y")
+    return f"{d.year}Q{(d.month - 1) // 3 + 1}", holders, names
+
+
+def breadth_rank(prev, cur):
+    """({cusip: (holders prev, holders cur)}, {new cusip: old cusip}, {cusip: (share below, share above)}).
+    A CUSIP change looks like one CUSIP losing most holders and another gaining them: merged when at least
+    half of the new CUSIP's holders held the old one."""
+    gain = [c for c in cur if len(cur[c]) >= 20 and len(prev.get(c, ())) < len(cur[c]) / 2]
+    lose = [c for c in prev if len(prev[c]) >= 20 and len(cur.get(c, ())) < len(prev[c]) / 2]
+    alias = {}
+    for n in gain:
+        o = max((o for o in lose if o not in alias.values()), key=lambda o: len(prev[o] & cur[n]), default=None)
+        if o and len(prev[o] & cur[n]) >= len(cur[n]) / 2:
+            alias[n] = o
+    empty = set()
+    counts = {c: (len(prev.get(c, empty) | prev.get(alias.get(c), empty)), len(cur.get(c, empty) | cur.get(alias.get(c), empty)))
+              for c in cur.keys() | prev.keys() if c not in alias.values()}
+    xs = sorted(b - a for a, b in counts.values())
+    n = len(xs)
+    pct = {c: (bisect_left(xs, b - a) / n, (n - bisect_right(xs, b - a)) / n) for c, (a, b) in counts.items()}
+    return counts, alias, pct
+
+
+def breadth_hist(state, quarter, cusip):
+    """Stored signed percentile (+ top side, - bottom side) for a CUSIP, following CUSIP changes back."""
+    for _ in range(3):
+        v = state["quarters"].get(quarter, {}).get(cusip)
+        if v is not None or cusip not in state["alias"]:
+            return v
+        cusip = state["alias"][cusip]
+
+
+def breadth_html(quarter, counts, pct, names, filers, state, url):
+    td = "border:1px solid #ccc;padding:2px 5px;white-space:nowrap;"
+    past = [q for q in sorted(state["quarters"]) if q < quarter][-BREADTH_HISTORY:]
+    red = sorted((c for c in counts if pct[c][0] >= 1 - BREADTH_TOP), key=lambda c: counts[c][0] - counts[c][1])
+    black = sorted((c for c in counts if pct[c][1] >= 1 - BREADTH_TOP), key=lambda c: counts[c][1] - counts[c][0])
+    tickers = cusip_tickers(red + black)
+    out = [f"<h3 style='font-family:Arial,sans-serif'>13F {quarter} 红黑榜</h3>",
+           f"<p style='font-family:Arial,sans-serif;font-size:13px'>{filers:,} filers, {len(counts):,} CUSIPs. "
+           f"Ranked by net change in institutional holders (holders this quarter - last quarter), top/bottom "
+           f"{BREADTH_TOP:.0%}. History: top (green) / bottom (red) 1, 5, 10, 20% in past quarters.</p>"]
+    for title, rows, side, color in (("红榜 / most new holders", red, 0, "#0a7d32"), ("黑榜 / most holders lost", black, 1, "#c62828")):
+        out += [f"<h4 style='font-family:Arial,sans-serif'>{title} ({len(rows)})</h4>",
+                "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
+                "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{h}</th>" for h in
+                ["Rank", "Ticker", "Issuer", "Holders", "Chg"] + [q[2:] for q in past]) + "</tr>"]
+        for c in rows:
+            a, b = counts[c]
+            tk = tickers.get(c)
+            link = f"<a href='https://13fpulse.com/en/stock/{html.escape(tk)}/'>{html.escape(tk)}</a>" if tk else c
+            hist = []
+            for q in past:
+                v = breadth_hist(state, q, c)
+                k = next((k for k in (1, 5, 10, 20) if v is not None and abs(v) >= 1 - k / 100), None)
+                hist.append(f"<span style='color:{'#0a7d32' if v > 0 else '#c62828'}'>{k}</span>" if k else "")
+            rank = round(pct[c][1 - side] * len(counts)) + 1  # ties share a rank; black list counts from the bottom
+            cells = [rank, link, html.escape(names.get(c, "")[:32]), f"{a:,} → {b:,}",
+                     f"<span style='color:{color}'>{b - a:+,}</span>"] + hist
+            out.append("<tr>" + "".join(f"<td style='{td}'>{x}</td>" for x in cells) + "</tr>")
+        out.append("</table>")
+    out.append(f"<p style='font-family:Arial,sans-serif;font-size:12px'>Source: <a href='{url}'>SEC 13F data set</a> "
+               f"(<a href='{F13_SETS_PAGE}'>all data sets</a>) · method like "
+               f"<a href='https://13fpulse.com/en/methodology/'>13FPulse</a></p>")
+    return "\n".join(out)
+
+
+def breadth_delta():
+    """(html, state) when SEC has published a 13F data set not yet ranked, else None.
+    Rankings for the past BREADTH_HISTORY quarters are filled in on the first run (one ~100MB zip per quarter)."""
+    state = json.loads(BREADTH_STATE.read_text()) if BREADTH_STATE.exists() else {"urls": {}, "quarters": {}, "alias": {}}
+    urls = f13_datasets()[-(BREADTH_HISTORY + 2):]
+    if urls[-1] in state["urls"]:
+        return None
+    start = min(i for i in range(1, len(urls)) if urls[i] not in state["urls"]) - 1
+    prev = prev_names = None
+    for u in urls[start:]:
+        quarter, cur, names = f13_dataset_holders(u)
+        print(f"13F 红黑榜: {quarter} <- {u}")
+        if prev is not None:
+            counts, alias, pct = breadth_rank(prev, cur)
+            state["urls"][u] = quarter
+            state["alias"] |= alias
+            state["quarters"][quarter] = {c: round(p if p >= q else -q, 4) for c, (p, q) in pct.items()
+                                          if max(p, q) >= BREADTH_KEEP}
+        prev, prev_names = cur, names | {k: v for k, v in (prev_names or {}).items() if k not in names}
+    keep = sorted(state["quarters"])[-(BREADTH_HISTORY + 1):]
+    state["quarters"] = {q: state["quarters"][q] for q in keep}
+    state["urls"] = {u: q for u, q in state["urls"].items() if q in keep}
+    filers = len(set().union(*cur.values()))
+    return breadth_html(quarter, counts, pct, prev_names, filers, state, urls[-1]), state
 
 
 # ---------- insider cluster buys (Form 4) + new 13D filings (SEC EDGAR daily index) ----------
@@ -1243,6 +1389,16 @@ def main():
         print(f"wrote {ALERTS_FEED}: {len(picks)} items")
     except Exception as e:
         print(f"FAIL: topic news: {e}", file=sys.stderr)
+    try:
+        b = breadth_delta()
+        if b:
+            write_feed(BREADTH_FEED, "13F 红黑榜", b[0], now)
+            BREADTH_STATE.write_text(json.dumps(b[1]))  # save only after the feed is written
+            print(f"wrote {BREADTH_FEED}")
+        else:
+            print("13F 红黑榜: no new SEC data set")
+    except Exception as e:
+        print(f"FAIL: 13F 红黑榜: {e}", file=sys.stderr)
     sys.exit(0 if ok else 1)
 
 
