@@ -233,6 +233,17 @@ def spark(xs):
     return "".join("▁▂▃▄▅▆▇█"[int((v - lo) / (hi - lo or 1) * 7)] for v in pts)
 
 
+def spark_flow(xs):
+    """Two-row sparkline around zero for flows, one char per value (last SPARK_POINTS):
+    inflows grow up from the midline, outflows hang down; 3 levels each side, scaled to the largest |flow|."""
+    v = xs[-SPARK_POINTS:]
+    m = max(abs(x) for x in v) or 1
+    lvl = lambda x: min(2, int(abs(x) / m * 3))
+    up = "".join("▁▄█"[lvl(x)] if x > 0 else " " for x in v)
+    dn = "".join("▔▀█"[lvl(x)] if x < 0 else " " for x in v)
+    return f"<span style='font-family:monospace;white-space:pre;line-height:1'>{up}\n{dn}</span>"
+
+
 def row(bars, typ):
     closes = [b[4] for b in bars]
     _, o, h, l, c = bars[-1][:5]
@@ -902,7 +913,7 @@ def etf_flows(today):
         return "\n".join(out)
 
     ratio = lambda x: None if x is None else (f"{x:+.1f}x", x)
-    trend = lambda vals: (lambda v: spark(v[-SPARK_DAYS:]) if len(v) > 1 else None)([x for x in vals if x is not None])
+    trend = lambda vals: (lambda v: spark_flow(v) if len(v) > 1 else None)([x for x in vals if x is not None])
     pct_aum = lambda f, a: None if f is None or not a else (f"{f / a * 100:+.2f}%", f)
 
     crow = []
