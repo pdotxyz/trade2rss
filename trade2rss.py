@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
@@ -608,6 +609,24 @@ def breadth_hist(state, quarter, cusip):
         cusip = state["alias"][cusip]
 
 
+def price_stats(ticker, since):
+    """(% since the last close on/before `since`, % YTD, % below all-time high) for the latest close; None where unavailable.
+    TradingView daily bars, plus monthly bars for the all-time high (intraday high)."""
+    try:
+        bars = tv_bars(ticker, n=300)[0]
+    except Exception:
+        return None, None, None
+    last = bars[-1][4]
+    day = lambda b: datetime.fromtimestamp(b[0], EASTERN).date()
+    base = [b[4] for b in bars if day(b) <= since]
+    ytd = [b[4] for b in bars if day(b).year < day(bars[-1]).year]
+    try:
+        ath = max(b[2] for b in tv_bars(ticker, n=1000, tf="1M")[0])
+    except Exception:
+        ath = None
+    return (pct(last, base[-1]) if base else None, pct(last, ytd[-1]) if ytd else None, pct(last, ath) if ath else None)
+
+
 def breadth_html(quarter, counts, pct, names, filers, state, url):
     td = "border:1px solid #ccc;padding:2px 5px;white-space:nowrap;"
     past = [q for q in sorted(state["quarters"]) if q < quarter][-BREADTH_HISTORY:]
@@ -618,6 +637,10 @@ def breadth_html(quarter, counts, pct, names, filers, state, url):
     if not tickers:
         raise RuntimeError("OpenFIGI returned no tickers")  # retry next run instead of publishing empty lists
     red, black = [c for c in red if c in tickers], [c for c in black if c in tickers]  # only tradable (US ticker)
+    y, q = int(quarter[:4]), int(quarter[-1])
+    qend = date(y, 3 * q, 31 if q in (1, 4) else 30)
+    with ThreadPoolExecutor(8) as ex:
+        px = dict(zip(red + black, ex.map(lambda c: price_stats(tickers[c], qend), red + black)))
     out = [f"<h3 style='font-family:Arial,sans-serif'>13F {quarter} 红黑榜</h3>",
            f"<p style='font-family:Arial,sans-serif;font-size:13px'>{filers:,} filers, {len(counts):,} CUSIPs. "
            f"Ranked by net change in institutional holders (holders this quarter - last quarter), top/bottom "
@@ -627,7 +650,7 @@ def breadth_html(quarter, counts, pct, names, filers, state, url):
         out += [f"<h4 style='font-family:Arial,sans-serif'>{title} ({len(rows)})</h4>",
                 "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
                 "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{h}</th>" for h in
-                ["Rank", "Ticker", "Issuer", "Holders", "Chg"] + [q[2:] for q in past]) + "</tr>"]
+                ["Rank", "Ticker", "Issuer", "Holders", "Chg", f"Px since {qend:%m-%d}", "YTD", "vs ATH"] + [q[2:] for q in past]) + "</tr>"]
         for c in rows:
             a, b = counts[c]
             tk = html.escape(tickers[c])
@@ -639,7 +662,9 @@ def breadth_html(quarter, counts, pct, names, filers, state, url):
                 hist.append(f"<span style='color:{'#0a7d32' if v > 0 else '#c62828'}'>{k}</span>" if k else "")
             rank = round(pct[c][1 - side] * len(counts)) + 1  # ties share a rank; black list counts from the bottom
             cells = [rank, link, html.escape(names.get(c, "")[:32]), f"{a:,} → {b:,}",
-                     f"<span style='color:{color}'>{b - a:+,}</span>"] + hist
+                     f"<span style='color:{color}'>{b - a:+,}</span>",
+                     ] + ["-" if x is None else f"<span style='color:{'#0a7d32' if x >= 0 else '#c62828'}'>{x:+.1f}%</span>"
+                          for x in px[c]] + hist
             out.append("<tr>" + "".join(f"<td style='{td}'>{x}</td>" for x in cells) + "</tr>")
         out.append("</table>")
     out.append(f"<p style='font-family:Arial,sans-serif;font-size:12px'>Source: <a href='{url}'>SEC 13F data set</a> "
