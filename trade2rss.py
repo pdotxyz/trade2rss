@@ -612,12 +612,17 @@ def breadth_html(quarter, counts, pct, names, filers, state, url):
     td = "border:1px solid #ccc;padding:2px 5px;white-space:nowrap;"
     past = [q for q in sorted(state["quarters"]) if q < quarter][-BREADTH_HISTORY:]
     red = sorted((c for c in counts if pct[c][0] >= 1 - BREADTH_TOP), key=lambda c: counts[c][0] - counts[c][1])
-    black = sorted((c for c in counts if pct[c][1] >= 1 - BREADTH_TOP), key=lambda c: counts[c][1] - counts[c][0])
+    black = sorted((c for c in counts if pct[c][1] >= 1 - BREADTH_TOP and counts[c][1]),  # 0 holders = gone (acquired, delisted)
+                   key=lambda c: counts[c][1] - counts[c][0])
     tickers = cusip_tickers(red + black)
+    if not tickers:
+        raise RuntimeError("OpenFIGI returned no tickers")  # retry next run instead of publishing empty lists
+    red, black = [c for c in red if c in tickers], [c for c in black if c in tickers]  # only tradable (US ticker)
     out = [f"<h3 style='font-family:Arial,sans-serif'>13F {quarter} 红黑榜</h3>",
            f"<p style='font-family:Arial,sans-serif;font-size:13px'>{filers:,} filers, {len(counts):,} CUSIPs. "
            f"Ranked by net change in institutional holders (holders this quarter - last quarter), top/bottom "
-           f"{BREADTH_TOP:.0%}. History: top (green) / bottom (red) 1, 5, 10, 20% in past quarters.</p>"]
+           f"{BREADTH_TOP:.0%}; only names with a US ticker, black list without names now held by no one. "
+           f"History: top (green) / bottom (red) 1, 5, 10, 20% in past quarters.</p>"]
     for title, rows, side, color in (("红榜 / most new holders", red, 0, "#0a7d32"), ("黑榜 / most holders lost", black, 1, "#c62828")):
         out += [f"<h4 style='font-family:Arial,sans-serif'>{title} ({len(rows)})</h4>",
                 "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
@@ -625,8 +630,8 @@ def breadth_html(quarter, counts, pct, names, filers, state, url):
                 ["Rank", "Ticker", "Issuer", "Holders", "Chg"] + [q[2:] for q in past]) + "</tr>"]
         for c in rows:
             a, b = counts[c]
-            tk = tickers.get(c)
-            link = f"<a href='https://13fpulse.com/en/stock/{html.escape(tk)}/'>{html.escape(tk)}</a>" if tk else c
+            tk = html.escape(tickers[c])
+            link = f"<a href='https://13fpulse.com/en/stock/{tk}/'>{tk}</a>"
             hist = []
             for q in past:
                 v = breadth_hist(state, q, c)

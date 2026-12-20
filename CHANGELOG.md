@@ -6,6 +6,7 @@ Dates are local (Asia/Shanghai). After any change, re-upload `trade2rss.py` to G
 - New feed **docs/13f.xml**: 13F 红黑榜 (top / bottom 1% by net change in institutional holders, all ~9k 13F filers,
   SEC Form 13F Data Sets), with the past 8 quarters' rank buckets and 13FPulse / SEC links. Only written when SEC publishes
   a new data set. State: `docs/13f_rank_state.json`. (`breadth_delta()`, `BREADTH_*` constants)
+  Only tradable names (US ticker); black list skips names held by no one this quarter.
 - trade.xml etf-flows tables: Trend is now a two-row zero-line chart, last 12 values, one char per day/week —
   inflows grow up (▁▄█), outflows hang down (▔▀█), 3 levels each side, scaled to the largest |flow|. (`spark_flow()`)
 

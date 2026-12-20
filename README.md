@@ -59,5 +59,6 @@ Low-freq, Holding (no fills, has positions), Flat. List changes: New / Dropped v
 13F 红黑榜 (docs/13f.xml): SEC Form 13F Data Sets (one zip per ~quarter, published ~1 month after the 13F deadline).
 Written only when a new data set appears. Per CUSIP: net change in distinct filers holding it (shares, no options/bonds) vs the previous
 data set's quarter, ranked over all CUSIPs (ETFs/funds included); red = top 1%, black = bottom 1%, with the past 8 quarters' top/bottom
-1/5/10/20% buckets. CUSIP changes (one CUSIP loses most holders, another gains them with >= half overlap) are merged.
+1/5/10/20% buckets. Only names with a US ticker (OpenFIGI) are listed; the black list skips names now held by no one
+(acquired, delisted, liquidated SPACs). CUSIP changes (one CUSIP loses most holders, another gains them with >= half overlap) are merged.
 First run downloads ~10 zips (~1GB); later quarters 2. State: docs/13f_rank_state.json.
