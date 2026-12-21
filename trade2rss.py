@@ -1378,11 +1378,12 @@ def main():
     if whale_state:
         WHALE_STATE.write_text(json.dumps(whale_state))
     print(f"wrote {FEED}: {ok} symbols ok")
-    parts, states = [], []
+    parts, states, n_new = [], [], 0
     try:
         trades, records, congress_state = congress_delta(now.strftime("%Y-%m-%d"))
         parts.append(congress_html(trades, records))
         states.append((CONGRESS_STATE, congress_state))
+        n_new += len(trades)
         print(f"congress: {len(trades)} new trades")
     except Exception as e:
         print(f"FAIL: congress trades: {e}", file=sys.stderr)
@@ -1390,6 +1391,7 @@ def main():
         filings, f13_state = f13_delta(now.strftime("%Y-%m-%d"))
         parts.append(f13_html(filings))
         states.append((F13_STATE, f13_state))
+        n_new += len(filings)
         print(f"13F: {len(filings)} new filings")
     except Exception as e:
         print(f"FAIL: 13F filings: {e}", file=sys.stderr)
@@ -1397,14 +1399,17 @@ def main():
         clusters, d13, edgar_state = edgar_delta(now.strftime("%Y-%m-%d"))
         parts.append(edgar_html(clusters, d13))
         states.append((EDGAR_STATE, edgar_state))
+        n_new += len(clusters) + len(d13)
         print(f"EDGAR: {len(clusters)} insider clusters, {len(d13)} new 13D")
     except Exception as e:
         print(f"FAIL: insider buys / 13D: {e}", file=sys.stderr)
-    if parts:
+    if parts and n_new:
         write_feed(CONGRESS_FEED, "congress trades, 13F, insider buys & 13D", "\n".join(parts), now)
-        for path, state in states:  # save only after the feed is written
-            path.write_text(json.dumps(state))
         print(f"wrote {CONGRESS_FEED}")
+    elif parts:
+        print(f"skipped {CONGRESS_FEED}: nothing new")
+    for path, state in states:  # save after the feed is written (or skipped: nothing new to lose)
+        path.write_text(json.dumps(state))
     try:
         picks, empty, news_state = gnews(NEWS_QUERIES, NEWS_STATE, now.strftime("%Y-%m-%d"))
         write_feed(NEWS_FEED, "investor news", news_html(picks, empty), now)
