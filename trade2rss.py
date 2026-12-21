@@ -1226,7 +1226,7 @@ def hl_whales(today):
     rank = {a: i + 1 for i, a in enumerate(order)}
     addrs = list(dict.fromkeys(list(WHALE_PINNED) + order[:WHALE_TOP_N]))
     since = int(time.time() * 1000) - 86400000
-    snap, rows_out, changes, agg = {}, [], [], {}
+    snap, rows_out, changes, agg, traded = {}, [], [], {}, {}
     for a in addrs:
         try:
             eq, pos, fills = hl_whale(a, since)
@@ -1270,7 +1270,9 @@ def hl_whales(today):
                     amt = (abs(s1) - abs(s0)) * px
                     g = (abs(s1) / abs(s0) - 1) * 100
                     act = f"{'Add' if amt > 0 else 'Reduce'} {side(s1)} " + (f"{g:+.0f}%" if g < 1000 else f"(from {money(v0).lstrip('+')})")
-                rows_out[-1]["dnet"] += (s1 - s0) * (v1 / abs(s1) if s1 else v0 / abs(s0) if s0 else 0)  # size change x price: trades only
+                d = (s1 - s0) * (v1 / abs(s1) if s1 else v0 / abs(s0) if s0 else 0)  # size change x price: trades only
+                rows_out[-1]["dnet"] += d
+                traded[coin] = traded.get(coin, 0.0) + d
                 if abs(amt) >= WHALE_CHANGE_PCT * max(pg, gross, 1):
                     changes.append([name, coin, act, amt, v1, pos[coin]["lev"] if coin in pos else None, info])
         time.sleep(0.5)
@@ -1334,9 +1336,14 @@ def hl_whales(today):
                          ["Trader", "Status", "Rank Now", "Rank Prev", "30D PnL", "Reason"],
                          rows or [["no list changes"] + [None] * 5]))
     top_coins = sorted(agg.items(), key=lambda kv: -(kv[1][0] + kv[1][1]))[:10]
-    out.append(table("hyperliquid whales by coin (top 10 by gross)",
-                     ["Coin", "Long", "Short", "Net", "Whales L / S"],
-                     [[c, u(g[0]), u(g[1]), m(g[0] - g[1]), f"{g[2]} / {g[3]}"] for c, g in top_coins]))
+    prev_net = {}  # previous run's whale list, net per coin (at that run's prices)
+    for ps in (base or {}).get("pos", {}).values():
+        for coin, (sz, v) in ps.items():
+            prev_net[coin] = prev_net.get(coin, 0.0) + (v if sz > 0 else -v)
+    out.append(table("hyperliquid whales by coin (top 10 by gross; Net vs Prev includes list changes, Traded vs Prev = same whales' trades only)",
+                     ["Coin", "Long", "Short", "Net", "Net vs Prev", "Traded vs Prev", "Whales L / S"],
+                     [[c, u(g[0]), u(g[1]), m(g[0] - g[1]), m(g[0] - g[1] - prev_net.get(c, 0.0)) if base else None,
+                       m(traded.get(c, 0.0)) if base else None, f"{g[2]} / {g[3]}"] for c, g in top_coins]))
     new_state = {"day": today, "base": base, "now": {"day": today, "pos": snap, "list": lst}}
     return "\n".join(out), new_state
 
