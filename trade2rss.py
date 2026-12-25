@@ -378,13 +378,19 @@ def congress_records(rows):
     return out
 
 
+CONGRESS_ROWS = 50  # max rows shown per item (a mass late filing can be thousands); watched filers always shown
+CONGRESS_WATCH = {"John James", "Jared Moskowitz"}  # kadoa filer_name; marked ⭐ and listed first
+
+
 def congress_html(trades, records):
     td = "border:1px solid #ccc;padding:2px 5px;"
     cols = ["Filer", "Ticker", "Asset", "Side", "Amount", "Traded", "Filed", "Lag", "vs SPY", "Record (closed)", "Source"]
-    out = [f"<h3 style='font-family:Arial,sans-serif'>congress trades (new: {len(trades)})</h3>",
+    out = [f"<h3 style='font-family:Arial,sans-serif'>congress trades (new: {len(trades)}"
+           f"{f', showing {CONGRESS_ROWS}' if len(trades) > CONGRESS_ROWS else ''})</h3>",
            "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>",
            "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"]
-    for r in trades:
+    watch = [r for r in trades if r["filer_name"] in CONGRESS_WATCH]
+    for r in watch + [r for r in trades if r["filer_name"] not in CONGRESS_WATCH][:max(0, CONGRESS_ROWS - len(watch))]:
         if r["branch"] == "congress":
             who = f"{(r['chamber'] or '').title()} {r['party'] or ''}-{r['state'] or ''}"
         else:
@@ -396,7 +402,8 @@ def congress_html(trades, records):
         vs = "-" if ex is None else f"{ex:+.1f}%"
         vs_color = "" if ex is None else "color:#0a7d32;" if ex > 0 else "color:#c62828;"
         src = f"<a href='{html.escape(r['doc_url'])}'>doc</a>" if r["doc_url"] else ""
-        cells = [html.escape(f"{r['filer_name']}{owner}, {who}"), html.escape(r["ticker"] or "-"),
+        cells = [("⭐ " if r["filer_name"] in CONGRESS_WATCH else "") + html.escape(f"{r['filer_name']}{owner}, {who}"),
+                 html.escape(r["ticker"] or "-"),
                  html.escape((r["asset_name"] or "")[:60]), f"<span style='{color}'>{html.escape(side)}</span>",
                  html.escape(r["amount_range_label"] or ""), r["transaction_date"] or "", r["filing_date"] or "",
                  f"{r['days_to_file']}d" if r["days_to_file"] is not None else "",
@@ -703,8 +710,25 @@ def breadth_delta():
 # ---------- insider cluster buys (Form 4) + new 13D filings (SEC EDGAR daily index) ----------
 
 EDGAR_STATE = Path("docs/edgar_state.json")
-CLUSTER_MIN = 3  # distinct insiders with open-market buys in the same company ...
+CLUSTER_VALUE = 100_000  # total open-market buys by insiders (any number, may act together) in one company ...
 CLUSTER_DAYS = 30  # ... filed within this many days
+INSIDER_MIN = 10_000  # ignore smaller buys (plan/ESPP-style noise)
+# whale marks: insiders putting real money in after a big drop (not a penny stock), or a known investor /
+# a listed company taking a non-controlling 13D stake
+WHALE_VALUE, WHALE_DROP, WHALE_PRICE = 250_000, 25, 1.0
+WHALE_13D = ("muddy waters", "icahn", "elliott", "pershing square", "starboard", "trian", "valueact", "third point",
+             "jana partners", "engaged capital", "ancora", "saba capital", "greenlight", "scion", "berkshire hathaway",
+             "baupost", "corvex", "sachem head", "legion partners", "politan", "mantle ridge", "irenic", "impactive",
+             "cevian", "land & buildings", "hindenburg", "kerrisdale", "citron")
+
+
+def year_high(ticker):
+    """(last close, % below 1-year high) from TradingView daily bars; (None, None) if unavailable."""
+    try:
+        bars = tv_bars(ticker, n=252)[0]
+    except Exception:
+        return None, None
+    return bars[-1][4], pct(bars[-1][4], max(b[2] for b in bars))
 
 
 def edgar_index(d):
@@ -756,6 +780,7 @@ def sc13d(path, filed):
     pct = re.search(r"<percentOfClass>\s*([\d.]+)", t)
     return {"subject": name("SUBJECT COMPANY"), "by": name("FILED BY"), "filed": filed,
             "cik": re.search(r"SUBJECT COMPANY:.*?CENTRAL INDEX KEY:\s*(\d+)", t, re.S).group(1).lstrip("0"),
+            "by_cik": re.search(r"FILED BY:.*?CENTRAL INDEX KEY:\s*(\d+)", t, re.S).group(1).lstrip("0"),
             "pct": pct.group(1) if pct else "", "path": path}
 
 
@@ -775,7 +800,7 @@ def edgar_delta(today):
                 try:
                     if form == "4":
                         b = form4_buy(path, d.isoformat())
-                        if b:
+                        if b and b["value"] >= INSIDER_MIN and b["ticker"].upper() not in ("", "NONE", "N/A"):
                             new_buys.append(b)
                     else:
                         d13.append(sc13d(path, d.isoformat()))
@@ -789,38 +814,66 @@ def edgar_delta(today):
     groups = {}
     for b in buys:
         groups.setdefault(b["cik"], []).append(b)
-    clusters = [g for c, g in groups.items() if c in fresh and len({b["owner"] for b in g}) >= CLUSTER_MIN]
+    # whales are remembered: an insider once in a whale group, or a 13D filer once marked, stays marked
+    whales = dict(base.get("whales", {})) if base else {}  # insider owner CIK -> "name (ticker)"
+    whales13 = dict(base.get("whales13d", {})) if base else {}  # 13D filer CIK -> name
+    px = {}
+    for c, g in groups.items():  # whole 30-day window, so older groups seed the list too
+        if sum(b["value"] for b in g) >= WHALE_VALUE:
+            px[c] = last_px, drop = year_high(g[0]["ticker"])
+            if last_px is not None and last_px >= WHALE_PRICE and drop <= -WHALE_DROP:
+                whales |= {b["owner"]: f"{b['name']} (${b['ticker']})" for b in g}
+    clusters = [g for c, g in groups.items() if c in fresh and (sum(b["value"] for b in g) >= CLUSTER_VALUE
+                                                                  or any(b["owner"] in whales for b in g))]
     clusters.sort(key=lambda g: -sum(b["value"] for b in g))
+    for i, g in enumerate(clusters):  # copy g[0] so price/whale don't end up in the saved state
+        clusters[i][0] = {**g[0], "px": px.get(g[0]["cik"]) or year_high(g[0]["ticker"]),
+                          "whale": any(b["owner"] in whales for b in g)}
     if d13:
         tk = {str(v["cik_str"]): v["ticker"] for v in json.loads(sec_get("https://www.sec.gov/files/company_tickers.json")).values()}
         for r in d13:
             r["ticker"] = tk.get(r["cik"], "")
-    return clusters, d13, {"day": today, "base": base, "cur": {"last": last.isoformat(), "buys": buys}}
+            by = r["by"].lower()
+            pct_ = float(r["pct"]) if r["pct"] else 100
+            r["whale"] = ("known investor" if any(w in by for w in WHALE_13D) else
+                          "watched" if r["by_cik"] in whales13 else
+                          "listed company" if r["by_cik"] in tk and pct_ < 20
+                          and r["by"].split()[0].lower() != r["subject"].split()[0].lower() else "")
+            if r["whale"]:
+                whales13[r["by_cik"]] = r["by"]
+    return clusters, d13, {"day": today, "base": base, "cur": {"last": last.isoformat(), "buys": buys,
+                                                                "whales": whales, "whales13d": whales13}}
 
 
 def edgar_html(clusters, d13):
     td = "border:1px solid #ccc;padding:2px 5px;"
     table = "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>"
     head = lambda cols: "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"
-    out = [f"<h3 style='font-family:Arial,sans-serif'>insider cluster buys ({CLUSTER_MIN}+ insiders, "
-           f"{CLUSTER_DAYS}d; new: {len(clusters)})</h3>", table,
-           head(["Ticker", "Company", "Insiders", "Total", "Buyers", "Last filed", "Source"])]
-    for g in clusters:
+    out = [f"<h3 style='font-family:Arial,sans-serif'>insider buys (total {money(CLUSTER_VALUE).lstrip('+')}+, "
+           f"{CLUSTER_DAYS}d; new: {len(clusters)})</h3>",
+           f"<p style='font-family:Arial,sans-serif;font-size:12px'>🐋 = includes a remembered whale insider (once bought "
+           f"{money(WHALE_VALUE).lstrip('+')}+ total in a ${WHALE_PRICE:.0f}+ stock {WHALE_DROP}%+ below its 1y high)</p>", table,
+           head(["Ticker", "Company", "Insiders", "Total", "vs 1y high", "Buyers", "Last filed", "Source"])]
+    for g in sorted(clusters, key=lambda g: not g[0].get("whale")):  # whales first, stable by total
         g = sorted(g, key=lambda b: b["filed"], reverse=True)
         buyers = "<br>".join(html.escape(f"{b['name']}" + (f" ({b['role']})" if b["role"] else "")) +
                              f" {money(b['value']).lstrip('+')} {b['date']}" for b in g)
         link = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={g[0]['cik']}&type=4"
-        cells = [html.escape(g[0]["ticker"] and f"${g[0]['ticker']}"), html.escape(g[0]["issuer"] or ""),
-                 str(len({b["owner"] for b in g})), money(sum(b["value"] for b in g)).lstrip("+"), buyers,
+        last, drop = g[0].get("px", (None, None))
+        cells = [("🐋 " if g[0].get("whale") else "") + html.escape(g[0]["ticker"] and f"${g[0]['ticker']}"),
+                 html.escape(g[0]["issuer"] or ""), str(len({b["owner"] for b in g})),
+                 money(sum(b["value"] for b in g)).lstrip("+"), "-" if drop is None else f"{drop:+.0f}%", buyers,
                  g[0]["filed"], f"<a href='{html.escape(link)}'>Form 4</a>"]
-        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (1, 4) else 'white-space:nowrap;'}'>{c}</td>"
+        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (1, 5) else 'white-space:nowrap;'}'>{c}</td>"
                                     for i, c in enumerate(cells)) + "</tr>")
     out += ["</table>", f"<h3 style='font-family:Arial,sans-serif'>new 13D filings (new: {len(d13)})</h3>", table,
             head(["Company", "Ticker", "Filed by", "% class", "Filed", "Source"])]
-    for r in sorted(d13, key=lambda r: r["filed"], reverse=True):
+    for r in sorted(d13, key=lambda r: (bool(r.get("whale")), r["filed"]), reverse=True):  # whales first
         acc = r["path"].rsplit("/", 1)[1][:-4]
         link = f"https://www.sec.gov/Archives/edgar/data/{r['path'].split('/')[2]}/{acc.replace('-', '')}/"
-        cells = [html.escape(r["subject"]), html.escape(r["ticker"] and f"${r['ticker']}"), html.escape(r["by"]),
+        cells = [("🐋 " if r.get("whale") else "") + html.escape(r["subject"]),
+                 html.escape(r["ticker"] and f"${r['ticker']}"),
+                 html.escape(r["by"]) + (f" ({r['whale']})" if r.get("whale") else ""),
                  f"{r['pct']}%" if r["pct"] else "", r["filed"], f"<a href='{link}'>filing</a>"]
         out.append("<tr>" + "".join(f"<td style='{td}'>{c}</td>" for c in cells) + "</tr>")
     out.append("</table>")
