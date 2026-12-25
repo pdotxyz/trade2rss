@@ -12,6 +12,7 @@ import re
 import string
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -972,6 +973,79 @@ def write_feed(path, name, description, now):
     ET.ElementTree(rss).write(path, encoding="utf-8", xml_declaration=True)
 
 
+# ---------- FINRA (top of trade.xml) ----------
+
+FINRA_SHORT = ["SPY", "QQQ"]
+FINRA_DAYS = 26
+FINRA_MARGIN_URL = "https://www.finra.org/rules-guidance/key-topics/margin-accounts/margin-statistics"
+
+
+def finra_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def finra_short_day(d):
+    """{symbol: short volume / total volume %} for one day, None if there is no file (holiday / not out yet)."""
+    try:
+        text = finra_get(f"https://cdn.finra.org/equity/regsho/daily/CNMSshvol{d:%Y%m%d}.txt")
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 404):
+            return None
+        raise
+    rows = (line.split("|") for line in text.splitlines())
+    return {x[1]: float(x[2]) / float(x[4]) * 100 for x in rows if len(x) > 4 and x[1] in FINRA_SHORT}
+
+
+def finra_short(today):
+    """Table rows, latest trading day."""
+    end = date.fromisoformat(today)
+    days = [d for d in (end - timedelta(i) for i in range(45, -1, -1)) if d.weekday() < 5]
+    with ThreadPoolExecutor(4) as ex:
+        data = [(d, x) for d, x in zip(days, ex.map(finra_short_day, days)) if x][-FINRA_DAYS:]
+    if len(data) < FINRA_DAYS:
+        raise RuntimeError(f"only {len(data)} daily short volume files")
+    asof, rows = data[-1][0].isoformat(), []
+    for s in FINRA_SHORT:
+        v = [x[s] for _, x in data]
+        rows.append([f"{s} short volume ratio ({FINRA_DAYS} days)", asof, f"{v[-1]:.1f}%", f"{v[-1] - v[-2]:+.1f} pts",
+                     f"{v[-1] - sum(v) / len(v):+.1f} pts", f"{min(v):.1f}% – {max(v):.1f}%", spark(v)])
+    return rows
+
+
+def finra_margin(today):
+    """Table row, latest month."""
+    text = re.sub(r"<[^>]+>", " ", finra_get(FINRA_MARGIN_URL))
+    data = re.findall(r"\b([A-Z][a-z]{2}-\d\d)\s+([\d,]+)\s+[\d,]+\s+[\d,]+", text)[::-1]  # oldest first, $ millions
+    if len(data) < 2:
+        raise RuntimeError("margin debt table not found")
+    asof, v = data[-1][0], [float(x.replace(",", "")) * 1e6 for _, x in data]
+    return [[f"Margin debt ({len(v)} months)", asof, f"${fmt('', v[-1])}", f"{pct(v[-1], v[-2]):+.1f}%",
+             f"{pct(v[-1], sum(v) / len(v)):+.1f}%", f"${fmt('', min(v))} – ${fmt('', max(v))}", spark(v)]]
+
+
+def finra_html(today):
+    rows = []
+    for name, source in (("Margin debt", finra_margin), ("Short volume ratio", finra_short)):
+        try:
+            rows += source(today)
+        except Exception as e:
+            print(f"FAIL: FINRA {name}: {e}", file=sys.stderr)
+            rows.append([name, "error", *["-"] * 5])
+    td = "border:1px solid #ccc;padding:3px 6px;"
+    out = ["<h3 style='font-family:Arial,sans-serif'>FINRA</h3>"
+           "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>"
+           "<tr style='background:#f0f0f0'>"
+           + "".join(f"<th style='{td}'>{c}</th>" for c in ["Name", "As of", "Latest", "vs Prev", "vs Avg", "Low – High", "Trend"])
+           + "</tr>"]
+    for r in rows:
+        out.append("<tr>" + "".join(f"<td style='{td}{'' if i == 0 else 'text-align:right;'}'>{html.escape(x)}</td>"
+                                    for i, x in enumerate(r)) + "</tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
 # ---------- ETF flows ----------
 
 ETF_STATE = Path("docs/etf_flows_state.json")
@@ -1373,6 +1447,7 @@ def main():
         body += "\n" + flows_html
     except Exception as e:
         print(f"FAIL: etf flows: {e}", file=sys.stderr)
+    body = finra_html(now.strftime("%Y-%m-%d")) + "\n" + body
     whale_state = None
     try:
         whales_html, whale_state = hl_whales(now.strftime("%Y-%m-%d"))
