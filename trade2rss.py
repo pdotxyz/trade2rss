@@ -1258,6 +1258,39 @@ def etf_flows(today):
     return "\n".join(out), new_state
 
 
+# ---------- exchange net inflow ----------
+
+CEX_TOP = 10  # exchanges shown, by assets
+
+
+def cex_flows():
+    """Exchange net inflow table (USD, all coins) from DefiLlama."""
+    keys = ["currentTvl", "inflows_24h", "inflows_1w", "inflows_1m"]
+    cexs = [x for x in get_json("https://api.llama.fi/cexs")["cexs"] if x.get("currentTvl")]
+    top = sorted(cexs, key=lambda x: -x["currentTvl"])[:CEX_TOP]
+    if not top:
+        raise RuntimeError("no exchange data")
+    rows = [[x["name"], *(x.get(k) for k in keys)] for x in top]
+    rows.append([f"Total (top {len(top)})", *(None if None in c else sum(c) for c in list(zip(*rows))[1:])])
+    td = "border:1px solid #ccc;padding:3px 6px;"
+
+    def cell(x, text):
+        color = "color:#0a7d32;" if x and x > 0 else "color:#c62828;" if x and x < 0 else ""
+        return f"<td style='{td}text-align:right;{color}'>{text}</td>"
+
+    out = ["<h3 style='font-family:Arial,sans-serif'>Exchange net inflow (USD, all coins)</h3>"
+           "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>"
+           "<tr style='background:#f0f0f0'>"
+           + "".join(f"<th style='{td}'>{c}</th>" for c in ["Exchange", "Assets", "24h", "7D", "30D", "30D % of assets"]) + "</tr>"]
+    for name, assets, *flows in rows:
+        share = None if flows[-1] is None else flows[-1] / assets * 100
+        out.append(f"<tr><td style='{td}'>{html.escape(name)}</td><td style='{td}text-align:right;'>${fmt('', assets)}</td>"
+                   + "".join(cell(x, money(x)) for x in flows)
+                   + cell(share, "-" if share is None else f"{share:+.1f}%") + "</tr>")
+    out.append("</table>")
+    return "\n".join(out)
+
+
 # ---------- Hyperliquid whales ----------
 
 WHALE_STATE = Path("docs/whale_state.json")
@@ -1500,6 +1533,10 @@ def main():
         body += "\n" + flows_html
     except Exception as e:
         print(f"FAIL: etf flows: {e}", file=sys.stderr)
+    try:
+        body += "\n" + cex_flows()
+    except Exception as e:
+        print(f"FAIL: exchange flows: {e}", file=sys.stderr)
     body = finra_html(now.strftime("%Y-%m-%d")) + "\n" + body
     whale_state = None
     try:
