@@ -713,6 +713,8 @@ EDGAR_STATE = Path("docs/edgar_state.json")
 CLUSTER_VALUE = 100_000  # total open-market buys by insiders (any number, may act together) in one company ...
 CLUSTER_DAYS = 30  # ... filed within this many days
 INSIDER_MIN = 10_000  # ignore smaller buys (plan/ESPP-style noise)
+INSIDER_RECORD = Path("docs/insider_record.json")  # past buys per insider, written by insider_backtest.py
+RECORD_MIN = 3  # fewer past buys than this = too few to judge
 # whale marks: insiders putting real money in after a big drop (not a penny stock), or a known investor /
 # a listed company taking a non-controlling 13D stake
 WHALE_VALUE, WHALE_DROP, WHALE_PRICE = 250_000, 25, 1.0
@@ -845,26 +847,40 @@ def edgar_delta(today):
                                                                 "whales": whales, "whales13d": whales13}}
 
 
+def insider_record(group, people):
+    """One line per buyer with a past record: times up / buys, $-weighted return, $ bought."""
+    out = []
+    for o, name in {b["owner"].lstrip("0"): b["name"] for b in group}.items():
+        if o in people:
+            n, up, ret, usd, nopx = people[o]
+            out.append(html.escape(name) + f": {up}/{n} 涨, 加权 {ret:+d}%, {money(usd).lstrip('+')}" +
+                       (f", 另 {nopx} 次无股价" if nopx else "") + (" (样本少)" if n < RECORD_MIN else ""))
+    return "<br>".join(out) or "-"
+
+
 def edgar_html(clusters, d13):
+    rec = json.loads(INSIDER_RECORD.read_text()) if INSIDER_RECORD.exists() else {"people": {}}
     td = "border:1px solid #ccc;padding:2px 5px;"
     table = "<table style='border-collapse:collapse;font-family:Arial,sans-serif;font-size:12px'>"
     head = lambda cols: "<tr style='background:#f0f0f0'>" + "".join(f"<th style='{td}'>{c}</th>" for c in cols) + "</tr>"
     out = [f"<h3 style='font-family:Arial,sans-serif'>insider buys (total {money(CLUSTER_VALUE).lstrip('+')}+, "
            f"{CLUSTER_DAYS}d; new: {len(clusters)})</h3>",
            f"<p style='font-family:Arial,sans-serif;font-size:12px'>🐋 = includes a remembered whale insider (once bought "
-           f"{money(WHALE_VALUE).lstrip('+')}+ total in a ${WHALE_PRICE:.0f}+ stock {WHALE_DROP}%+ below its 1y high)</p>", table,
-           head(["Ticker", "Company", "Insiders", "Total", "vs 1y high", "Buyers", "Last filed", "Source"])]
+           f"{money(WHALE_VALUE).lstrip('+')}+ total in a ${WHALE_PRICE:.0f}+ stock {WHALE_DROP}%+ below its 1y high)"
+           + (f"<br>历史战绩 = 该买家 {rec['from']} 至 {rec['to']} 的买入, 申报 6 个月后股价是否上涨; 加权 = 按买入金额加权的平均收益"
+              if rec["people"] else "") + "</p>", table,
+           head(["Ticker", "Company", "Insiders", "Total", "vs 1y high", "Buyers", "历史战绩", "Last filed", "Source"])]
     for g in sorted(clusters, key=lambda g: not g[0].get("whale")):  # whales first, stable by total
+        whale, (last, drop) = g[0].get("whale"), g[0].get("px", (None, None))  # only on g[0]: read before re-sorting
         g = sorted(g, key=lambda b: b["filed"], reverse=True)
         buyers = "<br>".join(html.escape(f"{b['name']}" + (f" ({b['role']})" if b["role"] else "")) +
                              f" {money(b['value']).lstrip('+')} {b['date']}" for b in g)
         link = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={g[0]['cik']}&type=4"
-        last, drop = g[0].get("px", (None, None))
-        cells = [("🐋 " if g[0].get("whale") else "") + html.escape(g[0]["ticker"] and f"${g[0]['ticker']}"),
+        cells = [("🐋 " if whale else "") + html.escape(g[0]["ticker"] and f"${g[0]['ticker']}"),
                  html.escape(g[0]["issuer"] or ""), str(len({b["owner"] for b in g})),
-                 money(sum(b["value"] for b in g)).lstrip("+"), "-" if drop is None else f"{drop:+.0f}%", buyers,
+                 money(sum(b["value"] for b in g)).lstrip("+"), "-" if drop is None else f"{drop:+.0f}%", buyers, insider_record(g, rec["people"]),
                  g[0]["filed"], f"<a href='{html.escape(link)}'>Form 4</a>"]
-        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (1, 5) else 'white-space:nowrap;'}'>{c}</td>"
+        out.append("<tr>" + "".join(f"<td style='{td}{'' if i in (1, 5, 6) else 'white-space:nowrap;'}'>{c}</td>"
                                     for i, c in enumerate(cells)) + "</tr>")
     out += ["</table>", f"<h3 style='font-family:Arial,sans-serif'>new 13D filings (new: {len(d13)})</h3>", table,
             head(["Company", "Ticker", "Filed by", "% class", "Filed", "Source"])]
