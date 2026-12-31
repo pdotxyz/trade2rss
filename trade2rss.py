@@ -7,6 +7,7 @@ import csv
 import html
 import io
 import json
+import os
 import random
 import re
 import string
@@ -417,7 +418,7 @@ def congress_html(trades, records):
 # ---------- 13F filings (SEC EDGAR) ----------
 
 F13_STATE = Path("docs/13f_state.json")
-SEC_UA = "trade2rss wtfdflj1eqmzuh367pn3@kill-the-newsletter.com"  # SEC requires a contact email in the UA
+SEC_UA = f"trade2rss {os.environ.get('SEC_CONTACT', '')}".strip()  # SEC requires a contact email in the UA (SEC_CONTACT secret)
 F13_FUNDS = {  # CIK -> label; Renaissance (1037389) left out: thousands of quant positions
     1510387: "Joel Greenblatt (Gotham)",
     1029160: "George Soros (Soros Fund Mgmt)",
